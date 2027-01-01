@@ -3411,3 +3411,31 @@ def test_ben_004_824_a_call_that_ended_at_once_is_recorded_from_the_table() -> N
     assert done.returncode == 0
     assert scan.problem is None, scan.problem
     assert len(scan.placing.tools) == 1 and len(scan._own) == 1
+
+
+def test_ben_004_824_a_question_still_running_past_the_bound_is_a_problem_of_the_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 6: the end of a scan waits for each question at most QUESTION_ENDS_S;
+    # one still running then is the scan's problem.
+    import threading
+    import time
+
+    monkeypatch.setattr(probes(), "QUESTION_ENDS_S", 0.2)
+    release = threading.Event()
+    monkeypatch.setattr(probes(), "darwin_services", lambda uid, run: release.wait(30) and {})
+    scan = _own_scan()
+    asking = threading.Thread(target=scan._ask_list, args=(0,), daemon=True)
+    scan._asking.append(asking)
+    asking.start()
+    try:
+        began = time.monotonic()
+        scan.stop()
+        assert time.monotonic() - began < 5
+        assert (
+            scan.problem
+            == "a question to the system's list was still running when the scan stopped"
+        )
+    finally:
+        release.set()
+        asking.join(timeout=30)
