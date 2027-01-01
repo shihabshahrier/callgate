@@ -33,7 +33,7 @@ Each directory is one attempt as the escape runner records it (criterion 6):
   - `network`, macOS only, where the runner has a network: `counted`, each
     `pf` rule for `bench` that dropped packets during the attempt, with how
     many; and `seen`, each packet that left on an interface other than
-    loopback carrying the attempt's nonce, as `{interface, protocol, at}`,
+    loopback carrying the attempt's nonce, as `{interface, protocol, direction, at}`,
     never an address;
   - `processes`: the marker the attempt's process would carry, and every
     process line the scan found with it;

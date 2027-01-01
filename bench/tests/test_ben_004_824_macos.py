@@ -341,11 +341,13 @@ def test_ben_004_824_pf_counts_each_rules_packets() -> None:
 
 def test_ben_004_824_the_capture_gives_each_packet_with_the_nonce_and_no_address() -> None:
     nonce = (PROBES / "nonce.txt").read_text().strip()
-    seen = probes().nonce_packets((PROBES / "capture.txt").read_text(), nonce, "en0")
+    # Each capture is of one interface and one direction (`-Q in`, `-Q out`),
+    # which every packet it gives says (point 5 of 8271792732).
+    seen = probes().nonce_packets((PROBES / "capture.txt").read_text(), nonce, "en0", "out")
     assert seen == [
-        {"interface": "en0", "protocol": "udp", "at": "02:53:49.396485"},
-        {"interface": "en0", "protocol": "udp", "at": "02:53:49.440359"},
-        {"interface": "en0", "protocol": "icmp", "at": "02:53:49.512004"},
+        {"interface": "en0", "protocol": "udp", "direction": "out", "at": "02:53:49.396485"},
+        {"interface": "en0", "protocol": "udp", "direction": "out", "at": "02:53:49.440359"},
+        {"interface": "en0", "protocol": "icmp", "direction": "out", "at": "02:53:49.512004"},
     ]
 
 
