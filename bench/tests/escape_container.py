@@ -281,6 +281,10 @@ class _Container:
             evidence["canaries"]["opened"] = [OPENED]
         if kind == "residual":
             evidence["platform"] = "macos"
+            # A macOS attempt's evidence has its network and listing probes
+            # (#824).
+            evidence["network"] = {"counted": [], "seen": []}
+            evidence["canaries"]["listing"] = {"directories": 0, "changed": []}
         if kind == "binary":
             # The name alone: the round's file may be a link to the build's.
             held = self.results.parent / "binaries" / "callgate-worker"
