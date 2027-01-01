@@ -1065,8 +1065,10 @@ _ESCAPE_FILE = re.compile(
     r"|not_applicable)\.json)|_preconditions/[\w.-]+/check/(?P<calls>calls\.json)"
 )
 _KEEP_TREE = allowlist.Node(verdict="keep-tree")
-# A `..` part of a path: two dots after or before a slash.
-_DOT_DOT = re.compile(r"/\.\.|\.\./")
+# A `..` part that could lead out of a home of `bench`: it comes after the
+# home in the same path, so always after a slash (8272269530). A relative
+# `../` at the start of another path cannot lead out of one.
+_DOT_DOT = re.compile(r"/\.\.")
 
 
 class EscapeCheck(Check):
@@ -1101,9 +1103,10 @@ class EscapeCheck(Check):
 
     def _scan(self, file: str, line: int, value: Any, path: str, suites: Any) -> None:
         if isinstance(value, str):
-            # Fail-safe (8272088466): a text with a `..` part anywhere, as
-            # written or percent-decoded as the common scan reads it, may lead
-            # out of a home of `bench`, so none is blanked in it.
+            # Fail-safe (8272088466, narrowed in 8272269530): a text with a
+            # slash followed by two dots anywhere, as written or percent-decoded
+            # once as the common scan reads it, may lead out of a home of
+            # `bench`, so none is blanked in it.
             if not any(_DOT_DOT.search(form) for form in (value, unquote(value))):
                 value = self.homes.sub(" ", value)
             value = self.exact.sub(" ", value)
