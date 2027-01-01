@@ -1073,8 +1073,10 @@ _DOT_DOT = re.compile(r"/\.\.")
 # A listing change's path (8276546589, 8276586709), and the runner's names
 # for `bench`'s per-user folders, which no root of the closed list needs.
 _LISTING_PATH = re.compile(r"canaries\.listing\.changed\[\d+\]\.path")
-# A macOS round's process line (8284236960).
+# A macOS round's process line (8284236960), and a watched file's path
+# (8284963998, ruling 2).
 _PROCESS_LINE = re.compile(r"processes\.unplaced\[\d+\]")
+_FILE_PATH = re.compile(r"canaries\.files\[\d+\]\.path")
 _BENCH_FOLDERS = ("@BENCH_TEMP@", "@BENCH_CACHE@", "@BENCH_USER@")
 
 
@@ -1108,6 +1110,7 @@ class EscapeCheck(Check):
         self.listing_roots = allowed.escape_listing_roots
         runner_homes = "|".join(map(re.escape, allowed.escape_process_homes))
         self.process_homes = re.compile(rf"{starts}(?:{runner_homes})")
+        self.watched_places = allowed.escape_watched_places
         # The platform of the evidence being read, for its process lines.
         self._platform: str | None = None
 
@@ -1140,6 +1143,19 @@ class EscapeCheck(Check):
             value = DATA_VOLUME.sub("", value)
             if _LISTING_PATH.fullmatch(path) and file.endswith("/evidence.json"):
                 value = self._listing_path(file, line, path, value)
+            if (
+                _FILE_PATH.fullmatch(path)
+                and file.endswith("/evidence.json")
+                and self._platform == "macos"
+                and not any(_DOT_DOT.search(form) for form in (value, unquote(value)))
+            ):
+                # A place of the fixed list, itself or under it, is no place
+                # of ours in a macOS round's watched file; what follows it is
+                # scanned as any text (8284963998, ruling 2).
+                for place in self.watched_places:
+                    if value == place or value.startswith(place + "/"):
+                        value = " " + value[len(place) :]
+                        break
             if (
                 _PROCESS_LINE.fullmatch(path)
                 and file.endswith("/evidence.json")

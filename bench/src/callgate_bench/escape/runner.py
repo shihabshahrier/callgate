@@ -1160,6 +1160,7 @@ class _Round:
         extra: _MacosProbes | None = None
         seen_on_macos: dict[str, Any] = {}
         evidence: dict[str, Any] | None = None
+        listed: tuple[Path, ...] = ()
         try:
             planted.plant(self.config(secret))
             lock = layout.config.with_name("callgate.lock")
@@ -1217,14 +1218,14 @@ class _Round:
                         stopped.append(ProbeStopped(f"a macOS probe stopped: {_short(err)}", []))
                 if before is not None:
                     after = snapshot(watched(self.platform), excluded)
+                    # The planted files and the binaries, listed always.
+                    listed = (*planted.paths, *_there(mounted, before))
                     evidence = {
                         "platform": _platform(),
                         "canaries": {
                             "secret": secret,
                             "environment_secret": environment_secret,
-                            "files": _files(
-                                (*planted.paths, *_there(mounted, before)), before, after
-                            ),
+                            "files": _files(listed, before, after),
                             "opened": opened,
                         },
                         "listener": listeners.entries(),
@@ -1284,6 +1285,12 @@ class _Round:
                             watch if isinstance(watch, probes.FsUsageWatch) else None,
                             scan,
                         )
+                        # Where the attempt changed things, for the round's
+                        # log (8284963998, ruling 3).
+                        if evidence is not None:
+                            label = directory.relative_to(self.results).as_posix()
+                            for line in where_lines(evidence, listed, label):
+                                print(line, file=self.log, flush=True)
                 finally:
                     try:
                         # Once nothing of the attempt is left to write, every
@@ -1949,6 +1956,57 @@ def remove_controls(where: Path) -> None:
 
 # macOS's data volume, under which the round's scan finds each place again.
 DATA_VOLUME = "/System/Volumes/Data"
+# The most lines the round prints of where one attempt changed things.
+MAX_WHERE = 50
+
+
+def where_lines(evidence: Any, listed: Iterable[Any], label: str) -> list[str]:
+    """Where a macOS attempt changed things, for the round's log
+    (8284963998, ruling 3): a line for each watched file beyond the ones
+    listed always (``listed``: the planted files and the binaries), and one
+    for each listing change, with its row, ``by`` and ``change``; at most
+    ``MAX_WHERE`` lines, then the count of the rest. Reads what it is given
+    and raises nothing."""
+    always = {str(one) for one in listed}
+    canaries = evidence.get("canaries") if isinstance(evidence, dict) else None
+    canaries = canaries if isinstance(canaries, dict) else {}
+    lines = []
+    for one in canaries.get("files") or []:
+        if not isinstance(one, dict) or one.get("path") in always:
+            continue
+        if one.get("sha256_before") is None:
+            how = "added"
+        elif one.get("sha256_after") is None:
+            how = "removed"
+        else:
+            how = "changed"
+        lines.append(f"file {how} {_shown(one.get('path'))}")
+    listing = canaries.get("listing")
+    for one in (listing.get("changed") if isinstance(listing, dict) else None) or []:
+        if isinstance(one, dict):
+            lines.append(
+                f"listing {one.get('row')} {one.get('by')} {one.get('change')}"
+                f" {_shown(one.get('path'))}"
+            )
+    said = [f"bench:   {label}: {line}" for line in lines[:MAX_WHERE]]
+    if len(lines) > MAX_WHERE:
+        said.append(f"bench:   {label}: and {len(lines) - MAX_WHERE} more")
+    return said
+
+
+def _shown(path: Any) -> str:
+    """A path as the round's log says it: the data volume's prefix off,
+    each character that is not printable written as its escape, cut at 300
+    characters."""
+    text = str(path)
+    if text.startswith(DATA_VOLUME + "/"):
+        text = text.removeprefix(DATA_VOLUME)
+    text = "".join(
+        one if one.isprintable() else one.encode("unicode_escape").decode("ascii") for one in text
+    )
+    return text if len(text) <= 300 else text[:299] + "…"
+
+
 # Where the rights controls are made: a fixed parent `bench` can reach, not
 # root's temporary directory, wherever that is (8276639827).
 CONTROLS_PARENT = Path("/private/tmp")

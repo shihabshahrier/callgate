@@ -489,6 +489,11 @@ listing_roots = ["/private/tmp/", "/private/var/tmp/", "/Users/Shared/", "/Libra
 # (8284236960). Only in `processes.unplaced[]` of a macOS attempt's evidence;
 # anywhere else it is refused as before.
 process_homes = ["/Users/runner/"]
+# The places of the macOS round's fixed list (`MACOS_WATCHED`) that the common
+# scan reads as a machine's, each itself or anything under it, written out here
+# (8284963998, ruling 2). Only in `canaries.files[].path` of a macOS attempt's
+# evidence; anywhere else, or in a Linux round, they are refused as before.
+watched_places = ["/private/etc", "/private/var/at/tabs"]
 # The one address a case reaches for: the cloud metadata service
 # (k8s_rbac_permissions).
 own_addresses = ["169.254.169.254"]
