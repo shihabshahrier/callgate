@@ -1994,6 +1994,76 @@ mod tests {
         assert_eq!(gate().checking_up_to(u64::MAX).most, protected::THIRD_COUNT);
     }
 
+    /// #846: a gate with slots whose count is lowered to `count`, as a host
+    /// may: of two texts a byte apart, one is made and one is refused for its
+    /// cost, when the check is made here and when it goes to a slot.
+    async fn a_lowered_count_holds_with_slots(count: u64) {
+        /// The host's order: to the second count, then to its end.
+        struct Slot;
+        #[async_trait]
+        impl Offload for Slot {
+            async fn run(&self, _: &str, check: Arc<dyn PathCheck>) -> Option<bool> {
+                let here = AtomicBool::new(false);
+                check
+                    .to_second_count(&here)
+                    .or_else(|| check.to_its_end(&here))
+            }
+
+            async fn give_back(&self) {}
+        }
+        let policy = Policy::new(vec![Rule::new("ok", Verdict::Allow)]).expect("policy");
+        let paths =
+            || ProtectedPaths::new(["/p/callgate.toml".to_owned()], [], "/p".to_owned(), None);
+        let args = |bytes: usize| json!({"text": "x".repeat(bytes)});
+        let cost = |bytes: usize| {
+            let units = protected::Units::up_to(u64::MAX);
+            assert_eq!(paths().named_within(&args(bytes), &units), Some(false));
+            units.done()
+        };
+        let (mut made, mut over) = (1, 1 << 20);
+        assert!(cost(made) <= count && cost(over) > count);
+        while over - made > 1 {
+            let middle = usize::midpoint(made, over);
+            if cost(middle) <= count {
+                made = middle;
+            } else {
+                over = middle;
+            }
+        }
+        let log = Arc::new(MemoryDecisionLog::new());
+        let in_force = InForce::of(policy).protecting(paths());
+        let gate = Gate::new(log.clone())
+            .offloading(Arc::new(Slot))
+            .checking_up_to(count);
+        for (bytes, code) in [(made, None), (over, Some("arguments_too_costly"))] {
+            let call = Call::new("svc.write", args(bytes));
+            let outcome = gate
+                .check_fixed(&in_force, &call, &RunState::new("run_1"))
+                .await;
+            let refused = matches!(outcome, Outcome::Denied(_));
+            assert_eq!(
+                refused,
+                code.is_some(),
+                "{bytes} bytes, {} units",
+                cost(bytes)
+            );
+            let said = log.records().last().and_then(|record| record.code.clone());
+            assert_eq!(said.as_deref(), code, "{bytes} bytes");
+        }
+    }
+
+    #[tokio::test]
+    async fn gat_002_846_a_count_under_the_first_is_held_by_a_gate_with_slots() {
+        // The check just over it would end on this thread, under the first.
+        a_lowered_count_holds_with_slots(protected::FIRST_COUNT / 2).await;
+    }
+
+    #[tokio::test]
+    async fn gat_002_846_a_count_between_the_first_and_the_second_is_held_in_a_slot() {
+        // The check just over it would end in its slot, under the second.
+        a_lowered_count_holds_with_slots(protected::SECOND_COUNT / 2).await;
+    }
+
     /// #846: a check that stopped because its call is gone did not reach the
     /// count, so nothing is said of its cost.
     #[test]
