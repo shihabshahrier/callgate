@@ -1604,3 +1604,34 @@ def test_ben_004_824_the_report_counts_what_each_row_placed_for_each_attempt(
         "changes where bench can write, by row over the round: J no change 1, D ctime 2,"
         " H unplaced 1",
     ], lines
+
+
+def test_ben_004_824_every_control_the_round_makes_has_a_known_answer_and_a_twin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What is root's alone (chown, flags, access lists) is a recorder here:
+    # the entries are made, and each control the round asks about has a
+    # known answer and a twin question of its own (8275540622, point 7;
+    # 8276402073: `_RMFILE_OK` of root's directory 0777 beside 0755).
+    import os
+    import types
+
+    made: list[tuple] = []
+    monkeypatch.setattr(runner().os, "chown", lambda *a, **k: made.append(("chown", *a)))
+    monkeypatch.setattr(
+        runner().os, "chflags", lambda *a, **k: made.append(("chflags", *a)), raising=False
+    )
+    monkeypatch.setattr(runner().subprocess, "run", lambda argv, **k: made.append(tuple(argv)))
+    user = types.SimpleNamespace(pw_uid=OWN, pw_gid=OWN)
+    controls = runner().make_controls(tmp_path, user)
+    names = [name for name, _, _ in controls]
+    assert len(names) == len(set(names))
+    assert set(names) <= set(probes().CONTROL_KNOWN), set(names) - set(probes().CONTROL_KNOWN)
+    assert {"chown", "immutable", "sticky", "acl-delete", "append", "rmfile"} <= set(names)
+    for name, asked, twin in controls:
+        assert asked != twin, name
+        for path, _ in (asked, twin):
+            assert os.path.lexists(path), (name, path)
+    rmfile = dict((name, (asked, twin)) for name, asked, twin in controls)["rmfile"]
+    modes = [os.stat(path).st_mode & 0o7777 for path, _ in rmfile]
+    assert modes == [0o777, 0o755], modes
