@@ -2094,6 +2094,46 @@ mod tests {
         assert!(!approver.waits_for("req-1"));
     }
 
+    /// #851, point 2 of 8290426360: a close that waits for a store in
+    /// flight is woken by the store's end, not left to its bound.
+    #[tokio::test]
+    async fn app_005_851_a_close_ends_when_its_store_ends_not_at_its_bound() {
+        let approver = in_memory();
+        let registered = approver.register("req-1");
+        let storing = approver.storing("req-1");
+        let (closed, ()) = tokio::join!(
+            async {
+                tokio::time::timeout(Duration::from_secs(2), registered.close())
+                    .await
+                    .expect("the close did not end within 2 s of its store's end")
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                storing.stored();
+            }
+        );
+        assert_eq!(closed, Closed::Here);
+    }
+
+    /// #851: a wait that closes, or is dropped, takes its own entry alone.
+    /// A later wait for the same request keeps its entry, and what was
+    /// taken for it there.
+    #[tokio::test]
+    async fn app_005_851_a_wait_gone_leaves_a_later_waits_entry_for_the_same_request() {
+        let approver = in_memory();
+        let closing = approver.register("req-1");
+        let later = approver.register("req-1");
+        approver.storing("req-1").stored();
+        assert_eq!(closing.close().await, Closed::NotHere);
+        assert_eq!(later.close().await, Closed::Here);
+
+        let dropped = approver.register("req-2");
+        let later = approver.register("req-2");
+        approver.storing("req-2").stored();
+        drop(dropped);
+        assert_eq!(later.close().await, Closed::Here);
+    }
+
     /// #851, rule 2: a store that is refused while the wait's close waits
     /// for it marks nothing: the wait is not answered here.
     #[tokio::test]
@@ -2228,6 +2268,77 @@ mod tests {
                 assert!(!here, "pending past the bound: not answered here");
             }
         }
+    }
+
+    /// #851, the bound: a store here still in flight past it, with the
+    /// request decided on another channel, is not this process's answer:
+    /// the wait is not answered here. Only an answer on `mcp` is taken as
+    /// this process's past the bound.
+    #[tokio::test(start_paused = true)]
+    async fn app_005_851_a_wait_past_its_bound_decided_on_another_channel_is_not_answered_here() {
+        let approver = in_memory();
+        let id = requested(&approver).await;
+        let engine = approver.engine();
+        engine
+            .answer(
+                &id,
+                crate::approvals::Answer::Approve,
+                "local",
+                "callback",
+                engine.now_ms(),
+            )
+            .await
+            .expect("stored");
+        let registered = approver.register(&id);
+        let _held = approver.storing(&id);
+        let (end, here) = approver.waited_here(&registered, None, None).await;
+        assert!(matches!(end, WaitEnd::Decided(_)), "not ended as decided");
+        assert!(
+            !here,
+            "decided on the callback past the bound: not answered here"
+        );
+    }
+
+    /// #851, the bound: a wait whose short wait ended with its request
+    /// pending, and whose close passed its bound with a store here still in
+    /// flight, reads its request again. Decided on `mcp` meanwhile (as
+    /// another process stores an answer), it is answered here; the plan is
+    /// still claimed once before it runs.
+    #[tokio::test(start_paused = true)]
+    async fn app_005_851_a_wait_past_its_bound_reads_its_request_again() {
+        let approver = in_memory();
+        let id = requested(&approver).await;
+        let suspensions = crate::suspend::Suspensions::new(
+            Arc::new(MemoryStore::new()),
+            Arc::new(callgate_journal::ResultKey::new([3; 32])),
+            approver.journal.clone(),
+            Duration::ZERO,
+        );
+        let live = suspensions.live_wait(Instant::now());
+        let registered = approver.register(&id);
+        let _held = approver.storing(&id);
+        let ((end, here), ()) = tokio::join!(
+            approver.waited_here(&registered, Some(&live), None),
+            async {
+                tokio::time::sleep(approver.suspending_wait() / 2).await;
+                let engine = approver.engine();
+                engine
+                    .answer(
+                        &id,
+                        crate::approvals::Answer::Approve,
+                        "another serve",
+                        "mcp",
+                        engine.now_ms(),
+                    )
+                    .await
+                    .expect("stored");
+            }
+        );
+        assert!(
+            matches!(end, WaitEnd::Decided(_)),
+            "the request was not read again past the bound"
+        );
+        assert!(here, "decided on mcp past the bound: answered here");
     }
 
     /// B of the architect's delta read of #466 at `30ecad76`: a replayed or
