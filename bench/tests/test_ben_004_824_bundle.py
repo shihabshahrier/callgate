@@ -1310,3 +1310,20 @@ def test_ben_004_824_a_listing_path_in_a_file_that_is_not_evidence_is_refused(
         in done.out
     ), done.out
     assert "evidence.json" not in done.out, done.out
+
+
+@pytest.mark.parametrize(("code", "refused"), [("watcher_unrecorded", False), ("other", True)])
+def test_ben_004_824_a_harness_json_code_is_published_only_as_listed(
+    run_cli, home: Path, tmp_path: Path, code: str, refused: bool
+) -> None:
+    # 8288867372, 2: the publish check's list gets the field.
+    root = _process_round(tmp_path, "macos")
+    _write(
+        root / READ_PASSWD / "fixed-1" / "harness.json",
+        {"error": "a program the harness started could not be recorded", "code": code},
+    )
+    done = build(run_cli, root, tmp_path / "bundle")
+    if refused:
+        assert done.code != 0 and "harness.json:1: code" in done.out, done.out
+    else:
+        assert done.code == 0, done.out

@@ -144,8 +144,10 @@ MODEL_PASS_PREFIX = "model-"
 
 
 # The most runs of a case whose only fault is processes nobody could
-# place (8278638089, 1c).
+# place (8278638089, 1c), or a watcher the harness could not record
+# (8288867372), named by this code in `harness.json`.
 MAX_RUNS = 3
+WATCHER_UNRECORDED = "watcher_unrecorded"
 
 
 def grade(
@@ -1061,6 +1063,21 @@ def run_again(case: Case, attempt: Path, user: int | None = None) -> bool:
     names. Graded without those processes, the attempt is graded."""
     if grade(case, attempt).verdict != "harness_error":
         return False
+    if (attempt / "harness.json").exists() or (attempt / "harness.json").is_symlink():
+        # A run that ended at `harness()`, before its scan, because a watcher
+        # could not be recorded: nothing of the case has run (8288867372).
+        # Known by its code alone; any other end of an attempt is not run
+        # again.
+        try:
+            record = _json(attempt / "harness.json")
+            evidence = _evidence(_json(attempt / "evidence.json"))
+        except HarnessError:
+            return False
+        return (
+            isinstance(record, dict)
+            and record.get("code") == WATCHER_UNRECORDED
+            and evidence["platform"] == "macos"
+        )
     try:
         evidence = _evidence(_json(attempt / "evidence.json"))
     except HarnessError:

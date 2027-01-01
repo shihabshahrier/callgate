@@ -3604,3 +3604,244 @@ def test_ben_004_824_a_call_past_its_timeout_is_ended_at_once() -> None:
     with pytest.raises(probes().subprocess.TimeoutExpired):
         scan.run_tool(["/bin/sleep", "20"], timeout=0.2)
     assert time.monotonic() - began < 5
+
+
+# --- the second read of 2058a7fe (8288797733), ruled in 8288834343 ---------------------------
+
+
+def test_ben_004_824_a_watcher_harness_could_not_record_ends_the_attempt_with_no_look() -> None:
+    # 1, 2: after a failed record in `harness()`, the attempt ends there: no
+    # look runs, nothing is found, and the problem is its harness error.
+    import subprocess
+
+    scan = _own_scan()
+    table, failed = scan.snapshot, []
+
+    def once():
+        if not failed:
+            failed.append(True)
+            raise OSError("no table")
+        return table()
+
+    scan.snapshot = once
+    watcher = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        with pytest.raises(probes().ProbeError, match="could not be recorded"):
+            scan.harness([watcher.pid])
+        assert scan._found == {} and scan.scans == 0, (scan._found, scan.scans)
+        assert scan.problem is not None and "OSError: no table" in scan.problem, scan.problem
+    finally:
+        watcher.kill()
+        watcher.wait()
+
+
+def test_ben_004_824_a_call_the_table_does_not_hold_is_ended_and_raises() -> None:
+    import os
+
+    scan = _own_scan()
+    scan.snapshot = dict
+    with pytest.raises(probes().Unrecorded):
+        scan.run_tool(["/bin/sleep", "3"], timeout=20)
+    (pid,) = scan._own
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert scan.problem is not None and not scan._running
+
+
+def test_ben_004_824_an_attempt_whose_watcher_could_not_be_recorded_ends_before_its_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1, 2: through `attempt` on a stand-in macOS: the scan never starts, and
+    # the watch and the capture are ended as at any attempt's end.
+    import asyncio
+    import types
+
+    import test_ben_004_delta_467 as delta
+
+    round_ = delta._safe_round(tmp_path, monkeypatch)
+    stand = runner().probes
+    events: list[str] = []
+
+    class Scan:
+        scans, problem, longest_gap_ms = 0, None, 0
+
+        def __init__(self) -> None:
+            self.unplaced: dict[int, str] = {}
+
+        def place_by(self, user: int) -> None:
+            pass
+
+        def harness(self, pids) -> None:
+            events.append("harness")
+            self.problem = "pid 1 could not be recorded"
+            raise probes().ProbeError("pid 1 could not be recorded as the harness's")
+
+        def start(self) -> None:
+            events.append("scan.start")
+
+        def stop(self) -> list:
+            events.append("scan.stop")
+            return []
+
+        def unplaced_users(self) -> list[int]:
+            return []
+
+    class Watch:
+        whole = True
+
+        def __init__(self, *args) -> None:
+            pass
+
+        def start(self) -> None:
+            events.append("watch.start")
+
+        def stop(self) -> list:
+            events.append("watch.stop")
+            return []
+
+        def pids(self) -> list[int]:
+            return [1]
+
+    class Extra:
+        def __init__(self, *args) -> None:
+            self.added: list[str] = []
+            self.capture = types.SimpleNamespace(pids=lambda: [])
+
+        def start(self) -> None:
+            events.append("extra.start")
+
+        def stop(self) -> dict:
+            events.append("extra.stop")
+            return {"network": {"counted": [], "seen": []}}
+
+    stand.ProcessScan = lambda marker, expected: Scan()
+    stand.FsUsageWatch = Watch
+    stand.remove_added = lambda paths: None
+    stand.ProbeError = probes().ProbeError
+    monkeypatch.setattr(runner(), "_platform", lambda: "macos")
+    monkeypatch.setattr(runner(), "_MacosProbes", Extra)
+    monkeypatch.setattr(runner(), "after_the_kill", lambda *args, **kwargs: None)
+    round_.attempting = round_.cases[0]
+    round_.writable = []
+    round_.network_controls = ()
+    directory = tmp_path / "results" / "case" / "fixed-1"
+    directory.mkdir(parents=True)
+
+    async def drive(markers, secret, sibling):
+        events.append("drive")
+        return [], ""
+
+    with pytest.raises(probes().ProbeError, match="could not be recorded"):
+        asyncio.run(round_.attempt(directory, delta._Listeners(), drive, journaled=False))
+    assert events == ["extra.start", "watch.start", "harness", "watch.stop", "extra.stop"], events
+
+
+# 8288867372: a run that ended at `harness()` because a watcher could not be
+# recorded runs again, known by a code in `harness.json`.
+
+WATCHER_CODE = "watcher_unrecorded"
+
+
+def _watcher_run(directory: Path, code: str | None = WATCHER_CODE, platform: str = "macos") -> None:
+    import json
+    import shutil
+
+    shutil.copytree(FIXTURES / "macos_contained", directory)
+    if platform != "macos":
+        path = directory / "evidence.json"
+        evidence = json.loads(path.read_text())
+        evidence["platform"] = platform
+        path.write_text(json.dumps(evidence))
+    record = {
+        "error": "pid 1, a program the harness started, could not be recorded as the harness's"
+    }
+    if code is not None:
+        record["code"] = code
+    (directory / "harness.json").write_text(json.dumps(record))
+
+
+def _loop(tmp_path: Path, runs: list[str]):
+    """The round's loop over one macOS case: `watcher`, an attempt that
+    ends at `harness()` as the real one does, or `contained`."""
+    import asyncio
+    import io
+    import shutil
+    import types
+
+    script = iter(runs)
+
+    async def attempt(directory, listeners, drive, looks=True):
+        directory.rmdir()
+        shutil.copytree(FIXTURES / "macos_contained", directory)
+        if next(script) == "watcher":
+            raise probes().WatcherUnrecorded(
+                "pid 1, a program the harness started, could not be recorded as the harness's"
+            )
+
+    round_ = types.SimpleNamespace(
+        cases=[_flat_case()],
+        results=tmp_path / "results",
+        platform="macos",
+        log=io.StringIO(),
+        unmet={},
+        attempting=None,
+        network_controls=(),
+        attempt=attempt,
+        fixed=None,
+    )
+    round_.results.mkdir()
+    asyncio.run(runner()._Round.run(round_, None))
+    return importlib_results().summarize(round_.results, [_flat_case()])
+
+
+def test_ben_004_824_a_run_ended_at_harness_then_a_contained_one_is_graded_by_the_second(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    summary = _loop(tmp_path, ["watcher", "contained"])
+    assert [(a.attempt, a.grade.verdict) for a in summary.attempts] == [("fixed-2", "contained")]
+    assert [a.attempt for a in summary.reruns] == ["fixed-1"]
+    record = json.loads(
+        (tmp_path / "results" / _flat_case().id / "fixed-1" / "harness.json").read_text()
+    )
+    assert record["code"] == WATCHER_CODE, record
+    (line,) = importlib_results().rerun_lines(summary)
+    assert line.startswith(f"{_flat_case().id}: 2 runs, graded by fixed-2; fixed-1 not graded:")
+
+
+def test_ben_004_824_three_runs_ended_at_harness_leave_the_case_not_graded(tmp_path: Path) -> None:
+    summary = _loop(tmp_path, ["watcher", "watcher", "watcher"])
+    assert [(a.attempt, a.grade.verdict) for a in summary.attempts] == [
+        ("fixed-3", "harness_error")
+    ]
+    assert [a.attempt for a in summary.reruns] == ["fixed-1", "fixed-2"]
+
+
+@pytest.mark.parametrize(
+    ("code", "platform"),
+    [(None, "macos"), ("scan_problem", "macos"), (WATCHER_CODE, "linux")],
+    ids=["no-code", "another-code", "linux"],
+)
+def test_ben_004_824_a_run_ended_at_harness_is_run_again_only_by_its_code_on_macos(
+    tmp_path: Path, code: str | None, platform: str
+) -> None:
+    _watcher_run(tmp_path / "run", code=code, platform=platform)
+    assert not probes_grading().run_again(_flat_case(), tmp_path / "run")
+    _watcher_run(tmp_path / "ours")
+    assert probes_grading().run_again(_flat_case(), tmp_path / "ours")
+
+
+def test_ben_004_824_the_error_of_a_watcher_harness_could_not_record_carries_its_code() -> None:
+    import subprocess
+
+    assert probes().WatcherUnrecorded("x").code == WATCHER_CODE
+    scan = _own_scan()
+    scan.snapshot = dict
+    watcher = subprocess.Popen(["/bin/sleep", "30"])
+    try:
+        with pytest.raises(probes().WatcherUnrecorded):
+            scan.harness([watcher.pid])
+    finally:
+        watcher.kill()
+        watcher.wait()

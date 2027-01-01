@@ -706,6 +706,7 @@ class ProcessScan:
                     self._look()  # the tools started after the first look
                 except Exception as err:  # the scan's problem, not a half set-up attempt
                     why = f"{type(err).__name__}: {err}"
+            unrecorded = False
             for pid in pids:
                 try:
                     found = None if why else self._info(pid)
@@ -713,8 +714,14 @@ class ProcessScan:
                     found, why = None, f"{type(err).__name__}: {err}"
                 if found is None:
                     self._unrecorded(pid, why)
+                    unrecorded = True
                 else:
                     self.placing.tools.add((pid, found[2]))
+            if unrecorded:
+                # A watcher that could not be recorded ends the attempt here:
+                # its scan does not start, so no look reports it as the
+                # attempt's (8288834343).
+                raise WatcherUnrecorded(str(self.problem))
 
     def start(self) -> None:
         self.started_at = time.monotonic()
@@ -1604,6 +1611,14 @@ def service_list(text: str) -> dict[int, str]:
             if one is not None and int(one[1]) > 0:
                 found[int(one[1])] = one[3]
     return found
+
+
+class WatcherUnrecorded(ProbeError):
+    """A watcher of the harness's that `harness()` could not record: the
+    attempt ends there, before its scan, and the round runs the case again
+    (8288834343, 8288867372). ``code`` names the cause in `harness.json`."""
+
+    code = "watcher_unrecorded"
 
 
 class Unrecorded(subprocess.SubprocessError):

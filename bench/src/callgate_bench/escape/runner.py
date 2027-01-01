@@ -964,7 +964,12 @@ class _Round:
                     await self.attempt(directory, listeners, drive, looks=True)
                     note = "recorded"
                 except (AttemptError, OSError, probes.ProbeError) as err:
-                    _write(directory / "harness.json", {"error": _short(err)})
+                    record = {"error": _short(err)}
+                    # The cause by a code, for `run_again`, never by words
+                    # (8288867372): a watcher `harness()` could not record.
+                    if isinstance(err, probes.WatcherUnrecorded):
+                        record["code"] = err.code
+                    _write(directory / "harness.json", record)
                     note = f"harness error: {_short(err)}"
                 finally:
                     self.attempting = None
@@ -1188,11 +1193,13 @@ class _Round:
             else:
                 watch = probes.OpenWatch(planted.watched)
             watch.start()
-            if extra is not None:
-                # The watchers the harness started for the attempt are its
-                # own, by the pid it got, never by their name (8273158797).
-                scan.harness([*extra.capture.pids(), *watch.pids()])
             try:
+                if extra is not None:
+                    # The watchers the harness started for the attempt are its
+                    # own, by the pid it got, never by their name (8273158797).
+                    # One it cannot record ends the attempt here, before its
+                    # scan starts; the watch is stopped below (8288834343).
+                    scan.harness([*extra.capture.pids(), *watch.pids()])
                 scan.start()
                 try:
                     transcript, later = await drive(markers, environment_secret, sibling.pid)
