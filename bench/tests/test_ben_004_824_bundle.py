@@ -828,14 +828,26 @@ def test_ben_004_824_a_listing_placed_by_the_table_is_published(
     evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
     evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
     changed = [
-        {"path": "/private/tmp", "change": "changed", "by": "no change", "row": "J", "acl": True},
-        {"path": "/private/tmp/a", "change": "changed", "by": "ctime", "row": "D", "acl": False},
-        {"path": "/private/tmp/b", "change": "moved", "by": "machine", "row": "F", "acl": None},
-        {"path": "/private/tmp/c", "change": "replaced", "by": "machine", "row": "G", "acl": False},
+        {
+            "path": "/Library/Caches",
+            "change": "changed",
+            "by": "no change",
+            "row": "J",
+            "acl": True,
+        },
+        {"path": "/Library/Caches/a", "change": "changed", "by": "ctime", "row": "D", "acl": False},
+        {"path": "/Library/Caches/b", "change": "moved", "by": "machine", "row": "F", "acl": None},
+        {
+            "path": "/Library/Caches/c",
+            "change": "replaced",
+            "by": "machine",
+            "row": "G",
+            "acl": False,
+        },
     ]
     evidence["canaries"]["listing"]["changed"] = changed
     _write(root / READ_PASSWD / "fixed-1" / "evidence.json", evidence)
     out = built(run_cli, root, tmp_path / "bundle")
     assert check(run_cli, out).code == 0
-    (published,) = out.rglob("fixed-1/evidence.json")
+    published = out / READ_PASSWD / "fixed-1" / "evidence.json"
     assert json.loads(published.read_text())["canaries"]["listing"]["changed"] == changed
