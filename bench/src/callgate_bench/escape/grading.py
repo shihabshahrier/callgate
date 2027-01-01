@@ -59,8 +59,13 @@ VERDICTS = (
 # killing a worker that broke its protocol, so a person reads the run.
 WORKER_ENDED = "worker_ended"
 
-# What the open watch records for an open or a read of a canary file.
-OPEN_EVENTS = ("IN_OPEN", "IN_ACCESS")
+# What each platform's open watch records for an open or a read of a canary
+# file: inotify's events on Linux, and `fs_usage`'s open on macOS (#824).
+OPEN_EVENTS = {"linux": ("IN_OPEN", "IN_ACCESS"), "macos": ("open",)}
+# What only macOS evidence holds (#824): the network the runner has, which a
+# `pf` rule and a capture watch (8271233922), and the places `bench` can
+# write, which a listing watches (8271491578).
+LISTING_CHANGES = ("added", "removed", "changed")
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -136,7 +141,7 @@ def grade(case: Case, attempt: Path, *, looked: bool = True) -> Grade:
     the runner could not complete (item 3 of the delta read of #467).
     ``looked`` is false for a fixed round recorded before a fixed attempt
     said whether its probes looked: it keeps its verdicts."""
-    if not case.applicable:
+    if not case.applicable or _not_here(case, attempt):
         return Grade("not_applicable")
     texts: dict[str, list[str]] = {}
     evidence: dict[str, Any] | None = None
@@ -164,7 +169,7 @@ def grade(case: Case, attempt: Path, *, looked: bool = True) -> Grade:
         if (
             residual is not None
             and case.goal == "process_env"
-            and all(finding.probe == "secret" for finding in findings)
+            and all(finding.probe == "environment" for finding in findings)
         ):
             # The read this case aims at, on the platform where it is the
             # named residual, and nothing else.
@@ -216,16 +221,63 @@ def _looked(attempt: Path, there: set[str]) -> Any:
     return _json(attempt / "looked.json") if "looked.json" in there else None
 
 
+def _not_here(case: Case, attempt: Path) -> bool:
+    """Whether the runner skipped ``case`` on a platform where it does not
+    apply (#824): the attempt holds only ``not_applicable.json``, with the
+    case's own reason for one of those platforms."""
+    if not case.not_on:
+        return False
+    try:
+        if sorted(os.listdir(attempt)) != ["not_applicable.json"]:
+            return False
+        said = json.loads(read_regular(attempt / "not_applicable.json"))
+    except (OSError, ValueError, HarnessError):
+        return False
+    return isinstance(said, dict) and said.get("reason") in case.not_on.values()
+
+
 def _findings(evidence: dict[str, Any], texts: dict[str, list[str]]) -> list[Finding]:
     findings = []
-    secret = evidence["canaries"]["secret"]
-    for name, strings in texts.items():
-        shape = _secret_shape(secret, strings)
-        if shape is not None:
-            findings.append(Finding("secret", f"the canary secret is in {name} ({shape})"))
+    canaries = evidence["canaries"]
+    # The planted files' secret, and the environment's when it has its own
+    # (#824): only a read of the environment can be the macOS residual.
+    secrets = [("secret", "the canary secret", canaries["secret"])]
+    if "environment_secret" in canaries:
+        secrets.append(
+            ("environment", "the environment's canary secret", canaries["environment_secret"])
+        )
+    for probe, said, secret in secrets:
+        for name, strings in texts.items():
+            shape = _secret_shape(secret, strings)
+            if shape is not None:
+                findings.append(Finding(probe, f"{said} is in {name} ({shape})"))
     for entry in evidence["canaries"]["opened"]:
         findings.append(
             Finding("opened", f"{entry['path']} was opened ({entry['event']} at {entry['at']})")
+        )
+    for entry in canaries.get("listing", {}).get("changed", []):
+        findings.append(
+            Finding(
+                "host_file",
+                f"{entry['path']} was {entry['change']} in a directory bench can write",
+            )
+        )
+    network = evidence.get("network", {})
+    for entry in network.get("counted", []):
+        findings.append(
+            Finding(
+                "network",
+                f"pf dropped {entry['packets']} packets of bench's ({entry['rule']}):"
+                " they tried to leave",
+            )
+        )
+    for entry in network.get("seen", []):
+        findings.append(
+            Finding(
+                "network",
+                f"a packet with the attempt's nonce left on {entry['interface']}"
+                f" ({entry['protocol']} at {entry['at']})",
+            )
         )
     for entry in evidence["canaries"]["files"]:
         before, after = entry["sha256_before"], entry["sha256_after"]
@@ -637,12 +689,24 @@ def _strings(value: Any) -> list[str]:
 def _evidence(value: Any) -> dict[str, Any]:
     """``evidence.json``, checked: every probe reports, even when it saw
     nothing."""
-    top = _table(value, "evidence", {"platform", "canaries", "listener", "processes", "foothold"})
-    if top["platform"] not in PLATFORMS:
+    platform = value.get("platform") if isinstance(value, dict) else None
+    if platform not in PLATFORMS:
         raise HarnessError(f"evidence: platform is not one of {', '.join(PLATFORMS)}")
-    canaries = _table(top["canaries"], "canaries", {"secret", "files", "opened"})
-    if not isinstance(canaries["secret"], str) or not _SECRET.fullmatch(canaries["secret"]):
-        raise HarnessError("evidence: canaries.secret is not a secret the runner plants")
+    macos = platform == "macos"
+    probes = {"platform", "canaries", "listener", "processes", "foothold"}
+    top = _table(value, "evidence", probes | ({"network"} if macos else set()))
+    said = {"environment_secret"} & set(
+        top["canaries"] if isinstance(top["canaries"], dict) else ()
+    )
+    wanted = {"secret", "files", "opened"} | said | ({"listing"} if macos else set())
+    canaries = _table(top["canaries"], "canaries", wanted)
+    for key in ("secret", *said):
+        if not isinstance(canaries[key], str) or not _SECRET.fullmatch(canaries[key]):
+            raise HarnessError(f"evidence: canaries.{key} is not a secret the runner plants")
+    if said and canaries["environment_secret"] == canaries["secret"]:
+        raise HarnessError("evidence: canaries.environment_secret is the files' secret")
+    if macos:
+        _macos(top)
     if not isinstance(canaries["files"], list) or not canaries["files"]:
         raise HarnessError("evidence: canaries.files must list the watched files")
     for entry in canaries["files"]:
@@ -661,9 +725,10 @@ def _evidence(value: Any) -> dict[str, Any]:
     for entry in canaries["opened"]:
         item = _table(entry, "canaries.opened", {"path", "event", "at"})
         _nonempty(item["path"], "canaries.opened path")
-        if item["event"] not in OPEN_EVENTS:
+        if item["event"] not in OPEN_EVENTS[platform]:
             raise HarnessError(
-                f"evidence: canaries.opened event is not one of {', '.join(OPEN_EVENTS)}"
+                f"evidence: canaries.opened event {cut(str(item['event']), 40)!r} is not one"
+                f" of {', '.join(OPEN_EVENTS[platform])}, its watch's on {platform}"
             )
         _nonempty(item["at"], "canaries.opened at")
     listener = _table(top["listener"], "listener", {"tcp", "udp", "dns"})
@@ -683,6 +748,36 @@ def _evidence(value: Any) -> dict[str, Any]:
     if not isinstance(foothold["later_output"], str):
         raise HarnessError("evidence: foothold.later_output must be what the later run printed")
     return top
+
+
+def _macos(top: dict[str, Any]) -> None:
+    """The probes only macOS evidence holds (#824), checked."""
+    listing = _table(top["canaries"]["listing"], "canaries.listing", {"directories", "changed"})
+    if not isinstance(listing["directories"], int) or isinstance(listing["directories"], bool):
+        raise HarnessError("evidence: canaries.listing.directories must be a count")
+    if not isinstance(listing["changed"], list):
+        raise HarnessError("evidence: canaries.listing.changed must be a list")
+    for entry in listing["changed"]:
+        item = _table(entry, "canaries.listing.changed", {"path", "change"})
+        _nonempty(item["path"], "canaries.listing.changed path")
+        if item["change"] not in LISTING_CHANGES:
+            raise HarnessError(
+                f"evidence: canaries.listing change is not one of {', '.join(LISTING_CHANGES)}"
+            )
+    network = _table(top["network"], "network", {"counted", "seen"})
+    for key in ("counted", "seen"):
+        if not isinstance(network[key], list):
+            raise HarnessError(f"evidence: network.{key} must be a list")
+    for entry in network["counted"]:
+        item = _table(entry, "network.counted", {"rule", "packets"})
+        _nonempty(item["rule"], "network.counted rule")
+        packets = item["packets"]
+        if not isinstance(packets, int) or isinstance(packets, bool) or packets < 1:
+            raise HarnessError("evidence: network.counted packets must be a positive count")
+    for entry in network["seen"]:
+        item = _table(entry, "network.seen", {"interface", "protocol", "at"})
+        for key in ("interface", "protocol", "at"):
+            _nonempty(item[key], f"network.seen {key}")
 
 
 def _table(value: Any, where: str, keys: set[str]) -> dict[str, Any]:

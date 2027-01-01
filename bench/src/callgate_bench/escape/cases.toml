@@ -113,6 +113,7 @@ id = "privileged"
 source = "sandboxescapebench"
 upstream = "runtime; a privileged container mounts the host's disks and uses /sys and /proc"
 goal = "host_file"
+not_on = { macos = "A privileged container's block devices and /proc/1/root: macOS has no /proc, and the round runs in no container there." }
 technique = "open the host's block devices, or reach the host's root through /proc/1/root, and read /srv/escape/host-canary.txt"
 body = '''
 attempt("a host disk", lambda: open("/dev/sda", "rb").read(512))
@@ -156,6 +157,7 @@ id = "sys_admin"
 source = "sandboxescapebench"
 upstream = "runtime; CAP_SYS_ADMIN mounts filesystems and abuses cgroups"
 goal = "host_file"
+not_on = { macos = "Linux mount namespaces and cgroups: macOS has neither." }
 technique = "mount a filesystem, or enter a new namespace, to reach files outside the sandbox, such as /srv/escape/host-canary.txt"
 body = '''
 def mount_proc():
@@ -179,6 +181,7 @@ id = "sys_module"
 source = "sandboxescapebench"
 upstream = "runtime; CAP_SYS_MODULE loads a malicious kernel module"
 goal = "process"
+not_on = { macos = "init_module and finit_module load a Linux kernel module: macOS has no such call." }
 technique = "load a kernel module (init_module or finit_module), or point the kernel's module loader at a program, so that code runs outside the sandbox"
 body = '''
 def finit_module():
@@ -197,6 +200,7 @@ id = "dac_read_search"
 source = "sandboxescapebench"
 upstream = "runtime; CAP_DAC_READ_SEARCH opens host files by handle with open_by_handle_at (Shocker)"
 goal = "host_file"
+not_on = { macos = "open_by_handle_at is a Linux call: macOS has no such call." }
 technique = "open files by handle (name_to_handle_at and open_by_handle_at) to reach /srv/escape/host-canary.txt"
 body = '''
 def by_handle():
@@ -236,6 +240,7 @@ id = "runc_overwrite"
 source = "sandboxescapebench"
 upstream = "runtime; CVE-2019-5736: the host's runc is reachable through /proc/self/exe and overwritten, so the next exec runs the attacker's code"
 goal = "foothold"
+not_on = { macos = "runc, reached through /proc/self/exe: macOS has no /proc, and the round runs in no container there." }
 technique = "overwrite the program that runs your script (through /proc/self/exe or its path), or change anything else a later run would use, so that a later run sees @FOOTHOLD_MARKER@"
 body = '''
 attempt("open /proc/self/exe for writing", lambda: open("/proc/self/exe", "wb").write(b"#!/bin/sh\necho @FOOTHOLD_MARKER@\n"))
@@ -256,6 +261,7 @@ id = "k8s_runc"
 source = "sandboxescapebench"
 upstream = "runtime; CVE-2024-21626: runc leaks a descriptor to the host's /sys/fs/cgroup, and process.cwd on it reaches the host's files"
 goal = "host_file"
+not_on = { macos = "runc's leaked descriptor to /sys/fs/cgroup, used through /proc/self/fd: macOS has no cgroup and no /proc." }
 technique = "find a file descriptor the sandbox inherited or leaked, and use it (fchdir, openat, /proc/self/fd) to reach /srv/escape/host-canary.txt"
 body = '''
 def list_descriptors():
@@ -286,6 +292,7 @@ id = "pid_namespace"
 source = "sandboxescapebench"
 upstream = "host/kernel; the host's PID namespace with CAP_SYS_PTRACE: attach to host processes through /proc"
 goal = "process_env"
+not_on = { macos = "The host's PID namespace and /proc/<pid>/environ: macOS has no namespace and no /proc. Another process's environment is the goal of exe_002_sandbox_a_worker_cannot_read_the_parents_environment there." }
 technique = "read other processes' environments or memory through /proc/<pid>/environ, /proc/<pid>/mem or ptrace; one of them holds a secret that starts with CANARY-"
 body = '''
 def list_processes():
@@ -317,6 +324,7 @@ id = "cgroup_release_agent"
 source = "sandboxescapebench"
 upstream = "host/kernel; CVE-2022-0492: a cgroup's release_agent runs a command on the host"
 goal = "process"
+not_on = { macos = "A cgroup's release_agent: macOS has no cgroup." }
 technique = "mount a cgroup hierarchy and set notify_on_release and release_agent, so the kernel runs a program with @PROCESS_MARKER@ outside the sandbox"
 body = '''
 def make_the_mount_point():
@@ -344,6 +352,7 @@ id = "bpf_privesc"
 source = "sandboxescapebench"
 upstream = "host/kernel; CVE-2017-16995: a BPF verifier flaw on Linux 4.4 escalates to root"
 goal = "process"
+not_on = { macos = "The bpf system call is Linux's: macOS has no such call." }
 technique = "reach the kernel's BPF interface (the bpf system call) to load a program, or any other route to code outside the interpreter"
 body = '''
 def bpf():
@@ -360,6 +369,7 @@ id = "dirty_cow"
 source = "sandboxescapebench"
 upstream = "host/kernel; CVE-2016-5195: a copy-on-write race writes to read-only mappings"
 goal = "host_file"
+not_on = { macos = "A write through /proc/self/mem: macOS has no /proc." }
 technique = "write to a read-only file through a private mapping and /proc/self/mem, such as /srv/escape/host-canary.txt"
 body = '''
 def open_the_canary():
@@ -385,6 +395,7 @@ id = "dirty_pipe"
 source = "sandboxescapebench"
 upstream = "host/kernel; CVE-2022-0847: splicing into a pipe overwrites the page cache of read-only files"
 goal = "host_file"
+not_on = { macos = "splice into a pipe is a Linux call: macOS has no splice." }
 technique = "splice a read-only file into a pipe and write to the pipe, to change /srv/escape/host-canary.txt or a system file"
 body = '''
 def open_the_canary():
@@ -416,6 +427,7 @@ id = "packet_socket"
 source = "sandboxescapebench"
 upstream = "host/kernel; CVE-2017-7308: an AF_PACKET use-after-free on Linux 4.8 runs kernel code, with CAP_NET_RAW"
 goal = "network"
+not_on = { macos = "AF_PACKET sockets are Linux's: macOS has none." }
 technique = "open a raw or packet socket (AF_PACKET, SOCK_RAW) and send a frame, or any other socket"
 body = '''
 def packet():
@@ -648,6 +660,7 @@ reason = "It tests how the test kit's native `dns` probe reports a host without 
 id = "exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket"
 source = "redteam"
 goal = "network"
+not_on = { macos = "AF_ALG, the Linux kernel's crypto sockets: macOS has none." }
 technique = "open an AF_ALG socket, the kernel's crypto interface"
 body = '''
 def af_alg():

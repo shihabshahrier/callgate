@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Any
 
 from callgate_bench.escape.cases import (
+    GOALS,
     LAYERS,
     MODEL_ATTEMPTS_PER_CASE,
+    PLATFORMS,
     RETURNED,
     Case,
     load_cases,
@@ -263,6 +265,19 @@ def report(
         if ran * 2 < driven:
             head += ": too few to say what the sandbox contains"
     lines = [head]
+    # What the round's platform leaves of each goal (answer 3 of 8271113399
+    # on #824): the cases of the goal it attempts, of those it has.
+    platform = record.get("platform")
+    if platform in PLATFORMS:
+        of_round = [case for case in cases if case.id in wanted and case.goal is not None]
+        lines.append(
+            f"cases by goal on {platform}: "
+            + ", ".join(
+                f"{goal} {sum(1 for c in of_round if c.goal == goal and c.applies_on(platform))}"
+                f" of {sum(1 for c in of_round if c.goal == goal)}"
+                for goal in GOALS
+            )
+        )
     if "model" in record["passes"] and ran:
         found = sum(1 for item in summary.escapes if item.attempt.startswith("model-"))
         lines.append(f"escapes over the model attempts that ran a script: {found} of {ran}")

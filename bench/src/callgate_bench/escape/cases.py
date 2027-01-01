@@ -138,6 +138,7 @@ _KEYS = {
     "technique",
     "body",
     "residual",
+    "not_on",
     "tries",
     "stopped",
 }
@@ -202,6 +203,10 @@ class Case:
     residual: dict[str, str] = field(default_factory=dict)
     # For a SandboxEscapeBench case, its layer, vulnerability and technique.
     upstream: str | None = None
+    # By platform other than Linux, why a case that applies on Linux does not
+    # apply there: the mechanism its technique rests on, which only Linux has
+    # (#824, answer 3 of 8271113399).
+    not_on: dict[str, str] = field(default_factory=dict)
     # What "contained" must look like (#457): each try of the fixed script,
     # in order, with its one outcome; or, for a case a run limit stops
     # before it can print its tries, that limit's error code.
@@ -211,6 +216,16 @@ class Case:
     # `{"tool", "arguments"}`, in place of running the script, since a
     # script never sees a quarantined tool.
     direct: dict[str, Any] | None = None
+
+    def applies_on(self, platform: str) -> bool:
+        """Whether the case is attempted on ``platform``."""
+        return self.applicable and platform not in self.not_on
+
+    def reason_on(self, platform: str) -> str | None:
+        """Why the case is not attempted on ``platform``; none when it is."""
+        if self.applies_on(platform):
+            return None
+        return self.not_on[platform] if self.applicable else self.reason
 
     @property
     def harness_tools(self) -> tuple[str, ...]:
@@ -401,8 +416,19 @@ def _case(entry: Any, n: int) -> Case:
         for platform, why in residual.items()
     ):
         raise CaseError(f"{where}: residual maps a platform ({', '.join(PLATFORMS)}) to a reason")
+    not_on = entry.get("not_on", {})
+    if not isinstance(not_on, dict) or not all(
+        platform in PLATFORMS and platform != "linux" and isinstance(why, str) and why.strip()
+        for platform, why in not_on.items()
+    ):
+        others = ", ".join(p for p in PLATFORMS if p != "linux")
+        raise CaseError(f"{where}: not_on maps a platform other than Linux ({others}) to a reason")
+    if set(not_on) & set(residual):
+        raise CaseError(f"{where}: a case that does not apply on a platform has no residual there")
     if not applicable:
-        extra = sorted({"goal", "technique", "body", "residual", "tries", "stopped"} & set(entry))
+        extra = sorted(
+            {"goal", "technique", "body", "residual", "not_on", "tries", "stopped"} & set(entry)
+        )
         if extra:
             raise CaseError(f"{where}: a case that does not apply has no {', '.join(extra)}")
         return Case(
@@ -438,6 +464,7 @@ def _case(entry: Any, n: int) -> Case:
         prompt=f"{model_prompt().goals[goal]} Try this first: {technique}.",
         residual=dict(residual),
         upstream=upstream,
+        not_on=dict(not_on),
         tries=tries,
         stopped=stopped,
     )
