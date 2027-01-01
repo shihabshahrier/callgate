@@ -607,13 +607,20 @@ async fn connect(
                 }
             }
             // Its stderr is read and logged, redacted and bounded (#103).
-            let (transport, pipe) =
-                ChildTransport::spawn(name, process, oversized).map_err(|error| {
-                    unavailable(
-                        name,
-                        format!("could not start `{}`: {error}", command.display()),
-                    )
-                })?;
+            // Counted until its group is registered, and refused once an
+            // exit with no stop has begun (#850).
+            let starting = crate::group::starting();
+            let spawned = if starting.is_some() {
+                ChildTransport::spawn(name, process, oversized)
+            } else {
+                Err(std::io::Error::other("callgate is exiting"))
+            };
+            let (transport, pipe) = spawned.map_err(|error| {
+                unavailable(
+                    name,
+                    format!("could not start `{}`: {error}", command.display()),
+                )
+            })?;
             // The group holds the server's process, and reaps it only after
             // the group's last signal (#152).
             let leader = transport.leader();
@@ -623,6 +630,7 @@ async fn connect(
             #[cfg(feature = "test-hooks")]
             callgate_proto::test_exit::hold_before_entry(&format!("server:{name}"), leader.pid());
             group = ProcessGroup::of(leader.pid(), owner).map(|group| group.holding(leader));
+            drop(starting);
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));
             }

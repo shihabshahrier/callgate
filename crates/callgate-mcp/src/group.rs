@@ -61,7 +61,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use callgate_proto::slots::{SLOTS, Slots};
+use callgate_proto::slots::{SLOTS, Slots, Spawning};
 
 /// How long a server has to exit after its input closes, and its group to
 /// end after SIGTERM, before the next step.
@@ -301,6 +301,11 @@ impl ProcessGroup {
             ENTERED.leave(id);
         }
         drop(groups);
+        // An exit with no stop has begun, and may have read the registry
+        // before this: the group is killed here (#850).
+        if ENTERED.is_closed() {
+            kill_now(id);
+        }
         Some(Self {
             handle: Handle { id, token },
         })
@@ -519,6 +524,25 @@ fn given_up(handle: Handle) {
             GRACE.as_secs()
         );
     }
+}
+
+/// A server's spawn begins (#850), counted until its group is registered
+/// ([`ProcessGroup::of`]): `None`, and nothing may be started, once an exit
+/// with no stop has begun.
+pub(crate) fn starting() -> Option<Spawning<'static>> {
+    ENTERED.spawning()
+}
+
+/// An exit with no stop begins (#850): no server starts from now on. Before
+/// [`wait_for_spawns`] and [`kill_all_now`].
+pub fn start_no_more() {
+    ENTERED.close();
+}
+
+/// Waits for the servers being started to be registered, for at most
+/// `bound`: whether none is left ([`Slots::wait_for_spawns`]).
+pub fn wait_for_spawns(bound: Duration) -> bool {
+    ENTERED.wait_for_spawns(bound)
 }
 
 /// SIGKILL to every server group registered now, at once (#385): for an

@@ -51,6 +51,11 @@ pub use callgate_exec::release_scratch;
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
 
+/// How long an exit with no stop waits for the children being started to be
+/// registered (#850; the ruling 8286965335). One that takes longer kills its
+/// child itself, if the process still runs by then.
+const SPAWNS_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// Kills every child callgate keeps registered, at once
 /// (#385, criterion 4), for an exit that runs no destructor and no stop: a
 /// panic on `main`, `serve`'s early-end deadline, or a write to a closed
@@ -59,11 +64,25 @@ pub use redaction::redact_panic_message;
 /// servers' process groups, whose signal macOS may need more than once, for
 /// at most half a second (#673). It takes no lock, allocates nothing and
 /// awaits nothing.
+///
+/// First no child is started any more, and those being started are waited
+/// for, for at most [`SPAWNS_WITHIN`] (#850): the kill of a server lets a
+/// request that waited behind its start begin another, which no kill and no
+/// stop would end.
 pub fn kill_children() {
     // #850 (test-hooks builds only): the record of the exits with no stop
     // has where the kill begins; a test can hold the exit after it.
     #[cfg(feature = "test-hooks")]
     callgate_proto::test_exit::record("exit");
+    #[cfg(unix)]
+    callgate_exec::start_no_more_children();
+    callgate_mcp::start_no_more_servers();
+    // One bound for both: a wait has what the one before it left.
+    let deadline = std::time::Instant::now() + SPAWNS_WITHIN;
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    #[cfg(unix)]
+    callgate_exec::wait_for_child_spawns(left());
+    callgate_mcp::wait_for_server_spawns(left());
     // The executor's registry is Unix only, as its sandbox is (#602).
     #[cfg(unix)]
     callgate_exec::kill_all_children_now();

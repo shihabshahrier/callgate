@@ -702,6 +702,18 @@ pub fn kill_all_now() {
     CHILDREN.each(kill_now);
 }
 
+/// An exit with no stop begins (#850): the executor starts no child from now
+/// on. Before [`wait_for_spawns`] and [`kill_all_now`].
+pub fn start_no_more() {
+    CHILDREN.close();
+}
+
+/// Waits for the children being started to be entered, for at most `bound`:
+/// whether none is left ([`Slots::wait_for_spawns`]).
+pub fn wait_for_spawns(bound: Duration) -> bool {
+    CHILDREN.wait_for_spawns(bound)
+}
+
 fn kill_now(id: i32) {
     #[cfg(test)]
     SENT.lock()
@@ -746,6 +758,11 @@ impl Owned {
         // stays in `serve`'s session, and holds no terminal.
         #[cfg(unix)]
         command.process_group(0);
+        // Counted until the child is entered, and refused once an exit with
+        // no stop has begun (#850): what starts then is ended by nothing.
+        let Some(spawning) = CHILDREN.spawning() else {
+            return Err(start_error("spawn: callgate is exiting"));
+        };
         // #850 (test-hooks builds only): the record of the exits with no
         // stop has each spawn, just before it, and a test can hold one after
         // it, its child running and not yet entered.
@@ -767,11 +784,14 @@ impl Owned {
             entered: None,
         };
         owned.enter(entered, None);
+        drop(spawning);
         Ok(owned)
     }
 
     /// Enters `id`, into `slot` when it is still free; a full registry is
-    /// said once.
+    /// said once. Once an exit with no stop has begun, its read may have been
+    /// before this, so the child is killed here (#850): one whose spawn the
+    /// exit gave up on, and one that was out to be probed.
     fn enter(&mut self, id: Option<i32>, slot: Option<usize>) {
         let Some(id) = id else {
             return;
@@ -788,6 +808,9 @@ impl Owned {
                 "the registry of children for an exit with no stop is full ({SLOTS}); \
                  a child not in it is ended only by a stop"
             );
+        }
+        if CHILDREN.is_closed() {
+            kill_now(id);
         }
     }
 

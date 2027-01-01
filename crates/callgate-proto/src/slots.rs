@@ -14,10 +14,20 @@
 //! - **Only a number above 1** is entered, and the read skips any other:
 //!   `kill(-1, …)` signals every process the user may signal, and
 //!   `kill(0, …)` our own group.
+//! - **The exit closes the registry first** (#850): [`close`](Slots::close)
+//!   sets a flag that is never cleared, and a spawn that begins after it
+//!   starts nothing. Each spawn counts itself ([`begin_spawn`](Slots::begin_spawn))
+//!   before it reads the flag, until its child is entered, and the exit
+//!   waits for that count ([`wait_for_spawns`](Slots::wait_for_spawns)), for a bounded time,
+//!   after it set the flag. So one side always sees the other: the exit
+//!   finds the child entered, or the spawn finds the registry closed. A
+//!   spawn the exit gave up on finds it closed once its child is entered,
+//!   and kills the child itself.
 //! - **A full registry** refuses the next number. That process still ends
 //!   with the usual stop; only the exits above miss it.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// How many numbers one registry holds.
 pub const SLOTS: usize = 1024;
@@ -28,6 +38,25 @@ pub struct Slots {
     slots: [AtomicI32; SLOTS],
     /// Whether a registration has found no slot yet.
     full: AtomicBool,
+    /// How many spawns have begun whose child is not entered yet.
+    spawning: AtomicUsize,
+    /// Whether an exit with no stop has begun: never cleared.
+    closed: AtomicBool,
+}
+
+/// How often [`Slots::wait_for_spawns`] looks again.
+const LOOK: Duration = Duration::from_millis(1);
+
+/// A spawn under way ([`Slots::spawning`]), held until its child is entered or
+/// the spawn has failed.
+#[derive(Debug)]
+#[must_use = "the spawn is counted only while this is held"]
+pub struct Spawning<'a>(&'a Slots);
+
+impl Drop for Spawning<'_> {
+    fn drop(&mut self) {
+        self.0.end_spawn();
+    }
 }
 
 impl Slots {
@@ -37,6 +66,8 @@ impl Slots {
         Slots {
             slots: [const { AtomicI32::new(0) }; SLOTS],
             full: AtomicBool::new(false),
+            spawning: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -103,13 +134,13 @@ impl Slots {
     /// it (#850, rule 1 of the architect's ruling 8286965335): from now on
     /// [`begin_spawn`](Self::begin_spawn) refuses. Never undone.
     pub fn close(&self) {
-        todo!("#850: the flag")
+        self.closed.store(true, Ordering::SeqCst);
     }
 
     /// Whether [`close`](Self::close) has been called: a spawn that finds it
     /// so after it entered its child ends that child (#850, rule 5).
     pub fn is_closed(&self) -> bool {
-        todo!("#850: the flag")
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Counts a spawn in flight, then reads the flag (#850, rule 2): false,
@@ -117,21 +148,45 @@ impl Slots {
     /// spawn then starts nothing. True means the spawn may go on, and calls
     /// [`end_spawn`](Self::end_spawn) once its child is entered or its spawn
     /// failed.
+    ///
+    /// The count goes up before the flag is read, and the exit sets the flag
+    /// before it reads the count: one side always sees the other.
     pub fn begin_spawn(&self) -> bool {
-        todo!("#850: the count")
+        self.spawning.fetch_add(1, Ordering::SeqCst);
+        if self.is_closed() {
+            self.end_spawn();
+            return false;
+        }
+        true
+    }
+
+    /// [`begin_spawn`](Self::begin_spawn), ended when what it gives is
+    /// dropped, so no way out of a spawn leaves it counted. `None` when the
+    /// registry is closed.
+    pub fn spawning(&self) -> Option<Spawning<'_>> {
+        // Lazily: a guard made for a refused spawn would end it twice.
+        self.begin_spawn().then(|| Spawning(self))
     }
 
     /// The spawn [`begin_spawn`](Self::begin_spawn) counted has entered its
     /// child, or failed (#850, rule 3).
     pub fn end_spawn(&self) {
-        todo!("#850: the count")
+        self.spawning.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Waits until no spawn is in flight, at most `bound`, looking again
     /// every millisecond or faster, with no lock, allocation or await
     /// (#850, rule 4). Whether none was left.
-    pub fn wait_for_spawns(&self, bound: std::time::Duration) -> bool {
-        todo!("#850: the wait, at most {bound:?}")
+    pub fn wait_for_spawns(&self, bound: Duration) -> bool {
+        let began = Instant::now();
+        while self.spawning.load(Ordering::SeqCst) > 0 {
+            let left = bound.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(LOOK));
+        }
+        true
     }
 }
 
@@ -353,6 +408,24 @@ mod tests {
             began.elapsed()
         );
         assert!(slots.is_closed(), "the flag was undone");
+    }
+
+    #[test]
+    fn dx_001_850_a_spawns_guard_counts_it_once_whichever_way_it_ends() {
+        // What the two spawn sites hold: one spawn under way while the guard
+        // lives, none once it is dropped, and none for a refused spawn.
+        let slots = Slots::new();
+        let count = || slots.spawning.load(Ordering::SeqCst);
+        let spawning = slots.spawning().expect("an open registry");
+        assert_eq!(count(), 1);
+        drop(spawning);
+        assert_eq!(count(), 0, "the guard did not end its spawn");
+        slots.close();
+        assert!(
+            slots.spawning().is_none(),
+            "a closed registry let one begin"
+        );
+        assert_eq!(count(), 0, "a refused spawn changed the count");
     }
 
     #[test]
