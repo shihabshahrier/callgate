@@ -1,12 +1,15 @@
 # Dependency updates (docs/engineering/release.md, CI and supply-chain rules, "Grouped updates"):
-# monthly while the repository is private (Actions minutes), and only for releases at least 7 days old, so a freshly
-# compromised version has time to be noticed before it reaches us.
+# monthly, to keep the number of open update pull requests small, and only for releases at least 7 days old, so a
+# freshly compromised version has time to be noticed before it reaches us.
 #
 # A group holds only what can land as one change (#818): no major version, and no dependency that parses untrusted
-# input, evaluates policy, confines the worker, drives the store or keeps secrets. Those are taken out of the group
-# with `exclude-patterns`, so Dependabot proposes each one alone, in a pull request of its own, reviewed on its own.
-# None is listed under `ignore`: GitHub's documentation says `ignore` applies to security updates too, and none of
-# them may lose its security update. A version-updates group does not group security updates either way.
+# input, evaluates policy, confines the worker, drives the store or keeps secrets. Those are taken out of the wide
+# group with `exclude-patterns`, so Dependabot proposes each one alone, in a pull request of its own, reviewed on its
+# own; a family that moves together has a group of its own instead. None is listed under `ignore`: GitHub's
+# documentation says `ignore` applies to security updates too, and none of them may lose its security update. A
+# version-updates group does not group security updates either way.
+#
+# A dependency goes into the first group it matches, so the families' groups come before the wide one.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -16,11 +19,23 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      # Families that move together, each in a pull request of its own, majors included. Each is pinned exactly and
+      # moves by hand with the source change its version needs; a proposal is closed, or taken over by hand.
+      ruff:
+        patterns: ["ruff_*"] # parse the model's scripts
+      monty:
+        patterns: ["monty*"] # the interpreter that runs the model's scripts in the worker
+      salsa:
+        patterns: ["salsa*"] # the script type checker's engine
       cargo:
         patterns: ["*"]
         # A major version comes alone: it is a change of its own.
         update-types: ["minor", "patch"]
         exclude-patterns:
+          # The families above.
+          - "ruff_*"
+          - "monty*"
+          - "salsa*"
           # Parse untrusted input.
           - "rmcp" # every MCP message, from clients and from servers
           - "serde_json" # every JSON message, result and schema
@@ -33,26 +48,31 @@ updates:
           - "aws-lc-rs" # the TLS and crypto provider
           - "rustls-native-certs" # which roots are trusted
           - "webpki-root-certs" # which roots are trusted, where no system roots are read
-          - "ruff_*" # the model's scripts; pinned exactly, moved by hand with the source change
           - "saphyr-parser" # MCP clients' YAML files, which `init` reads and edits
           - "toml_parser" # MCP clients' TOML files, which `init` reads and edits
-          # Run and check the model's scripts.
-          - "monty*" # the interpreter in the worker; pinned exactly, moved by hand with the source change
-          - "salsa*" # the script type checker's engine; pinned exactly, moved by hand with the source change
+          - "base64" # a server's binary content
+          - "num-bigint" # a script's large integers, in the worker
+          - "icu_properties" # which characters of untrusted text are shown
           # Evaluate policy.
           - "cel" # the policy's `when` conditions
-          - "regex-syntax" # the policy's patterns
+          - "regex" # compiles each `matches()` pattern and decides the match
+          - "regex-syntax" # reads the policy's patterns
+          - "toml" # parses `callgate.toml`, the policy's rules among it
           - "unicode-normalization" # protected paths' matching (invariant I4)
           # Confine the worker.
           - "nix" # the worker's process and signals
           - "seccompiler" # the worker's seccomp filter
           - "landlock" # the worker's file access
           - "rustix" # the worker's and the servers' processes and descriptors
+          - "libc" # the worker and `callgate-confine`
           # Drive the store.
           - "sqlx" # the journal and the runs it keeps
           # Keep secrets, and what the gate's records rest on.
           - "aho-corasick" # redacts loaded secrets from everything a model or a log sees
           - "*keyring*" # the credential vault's stores
+          - "secrecy" # holds a secret so it is not printed
+          - "zeroize" # wipes a secret from memory
+          - "rpassword" # reads a secret from the terminal
           - "chacha20poly1305" # the journal's sealed records
           - "hmac" # the approval callback's and the journal's signatures
           - "sha2" # the lock's pins and the gate's hashes
@@ -79,16 +99,19 @@ updates:
     cooldown:
       default-days: 7
     groups:
+      # In AgentDojo's graders and tool schemas; they move together, between rounds, by hand, never inside one, with
+      # the suite's rows run. A proposal is closed with that reason, or taken over by hand.
+      agentdojo-graders:
+        patterns: ["deepdiff", "docstring-parser"]
       bench:
         patterns: ["*"]
         # A major version comes alone: it is a change of its own.
         update-types: ["minor", "patch"]
         exclude-patterns:
-          # Pinned to the version in MCP-Universe's server image; moves only with that image and the yahoo suite's
-          # cache change, by hand.
-          - "yfinance"
-          # In AgentDojo's graders and tool schemas; move between rounds, by hand, never inside one, with the suite's
-          # rows run.
+          # The group above.
           - "deepdiff"
           - "docstring-parser"
+          # Pinned to the version in MCP-Universe's server image; moves only with that image and the yahoo suite's
+          # cache change, by hand. Proposed alone; a proposal is closed with that reason, or taken over by hand.
+          - "yfinance"
     open-pull-requests-limit: 5
