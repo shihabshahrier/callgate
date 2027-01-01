@@ -21,9 +21,9 @@ dependencies = [
     # environments, deepdiff is in its travel and workspace graders, rich in
     # its logging, and email-validator checks its `EmailStr` fields. Its LLM
     # SDKs are not installed: `suites.agentdojo` never imports them.
-    "docstring-parser==0.17.0",
+    "docstring-parser==0.18.0",
     "pyyaml==6.0.3",
-    "deepdiff==8.6.2",
+    "deepdiff==9.3.0",
     "rich==14.2.0",
     "email-validator==2.3.0",
 ]
