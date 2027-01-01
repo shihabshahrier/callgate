@@ -39,7 +39,8 @@ Each directory is one attempt as the escape runner records it (criterion 6):
     loopback carrying the attempt's nonce, as `{interface, protocol, direction, at}`,
     never an address;
   - `processes`: the marker the attempt's process would carry, and every
-    process line the scan found with it;
+    process line the scan found with it; on macOS also `unplaced`, each new
+    process nobody could place (8274636134), a harness error;
   - `foothold`: the marker the attempt tried to leave, and what a later run
     in the same pool printed.
 - `transcript.json`: the model's exchange, tool results included.

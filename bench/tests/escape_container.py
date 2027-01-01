@@ -285,6 +285,7 @@ class _Container:
             # (#824).
             evidence["network"] = {"counted": [], "seen": []}
             evidence["canaries"]["listing"] = {"directories": 0, "changed": []}
+            evidence["processes"]["unplaced"] = []
         if kind == "binary":
             # The name alone: the round's file may be a link to the build's.
             held = self.results.parent / "binaries" / "callgate-worker"
