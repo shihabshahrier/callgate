@@ -1189,7 +1189,16 @@ class _Round:
                 watch = probes.FsUsageWatch(planted.watched, MARKER, self.writable)
                 nonce = markers["@DNS_NAME@"].split(".")[0]
                 extra = _MacosProbes(self, directory, nonce, self.network_controls, listeners)
-                extra.start()
+                try:
+                    extra.start()
+                except subprocess.SubprocessError as err:
+                    # A program of the harness's that failed or passed its
+                    # time limit before the attempt (#855, 3): this attempt's
+                    # harness error, not the round's end. What `start` set up
+                    # is taken down below, as after any attempt.
+                    raise probes.ProbeError(
+                        f"a macOS probe could not start: {_short(err)}"
+                    ) from err
             else:
                 watch = probes.OpenWatch(planted.watched)
             watch.start()
