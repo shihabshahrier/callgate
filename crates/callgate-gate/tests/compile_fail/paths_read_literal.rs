@@ -9,6 +9,6 @@ fn main() {
     let _ = PathsRead {
         args: Arc::new(serde_json::json!({})),
         protected: Arc::new(ProtectedPaths::default()),
-        named: false,
+        refusal: None,
     };
 }
