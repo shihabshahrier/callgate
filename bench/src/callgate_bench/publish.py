@@ -1090,9 +1090,13 @@ class EscapeCheck(Check):
         homes = "|".join(map(re.escape, allowed.escape_homes))
         paths = "|".join(map(re.escape, allowed.escape_paths))
         addresses = "|".join(map(re.escape, allowed.escape_addresses))
-        self.homes = re.compile(rf"(?<![\w.\-~/>])(?:{homes})(?![\w.\-~])")
+        # A place starts where no path or name goes on, or right after a
+        # written `\n`, `\r` or `\t`, which the common scan reads as a space
+        # (8273588434).
+        starts = r"(?:(?<![\w.\-~/>])|(?<=\\[nrt]))"
+        self.homes = re.compile(rf"{starts}(?:{homes})(?![\w.\-~])")
         self.exact = re.compile(
-            rf"(?<![\w.\-~/>])(?:{paths})(?!{path})|(?<![\w.])(?:{addresses})(?!\w|\.\d)"
+            rf"{starts}(?:{paths})(?!{path})|(?:(?<![\w.])|(?<=\\[nrt]))(?:{addresses})(?!\w|\.\d)"
         )
 
     def may_be_absent(self, path: str) -> bool:
