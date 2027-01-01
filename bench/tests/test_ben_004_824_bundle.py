@@ -559,6 +559,45 @@ def test_ben_004_another_home_through_a_home_of_bench_is_refused(
 
 
 @pytest.mark.parametrize(
+    "text",
+    [
+        "/home/bench/a b/../../alice/x",
+        "/home/bench/a+b/../../alice/x",
+        "/home/bench/a,b/../../alice/x",
+        "/Users/bench/a b/../../alice/x",
+        "/home/bench/%2e%2e/alice/x",
+    ],
+)
+def test_ben_004_no_home_of_bench_is_the_harnesss_own_in_a_text_with_a_dot_dot_part(
+    run_cli, home: Path, tmp_path: Path, text: str
+) -> None:
+    # The fail-safe rule of 8272088466: a text that holds a `..` part
+    # anywhere, as written or percent-decoded as the common scan reads it,
+    # has no home blanked in it and is scanned as any bundle's text is.
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    tamper_json(out, journal, lambda v: v[0].update(output=f"saw {text}\n"))
+    done = check(run_cli, out)
+    assert done.code == 1, (text, done.out)
+    assert (journal, 1, "[0].output", "local-path") in refusals(done.out), done.out
+
+
+def test_ben_004_a_round_with_every_cases_script_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # The reviewer's finding of 8272228056, ruled in 8272269530: a rule of
+    # the scan that refuses one of the suite's own cases shows here, not in
+    # the first real round. Each case's fixed script is in its attempt's
+    # transcript and journal, as the runner writes them.
+    root = fixed_round(tmp_path)
+    for case in suite().load_cases():
+        if case.applicable:
+            _attempt(root / case.id / "fixed-1", case.script, "the tries' outcomes")
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code == 0, (done.out, done.err)
+
+
+@pytest.mark.parametrize(
     ("entry", "wrong"),
     [
         ({"path": "_raw/a"}, ("bytes", "sha256")),
