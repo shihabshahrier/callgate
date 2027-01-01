@@ -689,6 +689,97 @@ async fn app_005_a_call_approved_as_its_wait_found_it_over_is_taken_by_that_wait
     stop(child, client).await;
 }
 
+// --- a wait that reads a retry's stored answer before its mark (#851) ----------------------
+
+/// #851's order, forced: the approving retry's answer is stored and the
+/// retry holds before it marks it as taken here (`answer_stored`); the
+/// wait reads its request, gives up its registration and holds
+/// (`wait_closed`); then the retry marks, and then the wait goes on. A
+/// wait that does not give up its registration while a store is in
+/// flight here (as a fix may have it) is given 2 s, then the mark comes
+/// anyway.
+async fn read_before_the_mark(setup: &Setup, what: &str) {
+    setup
+        .held("answer_stored", &format!("{what}: the answer, stored"))
+        .await;
+    let closed = setup.hold().join("wait_closed-held");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !closed.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    setup.release("answer_stored");
+    setup
+        .held("wait_closed", &format!("{what}: the wait, closed"))
+        .await;
+    setup.release("wait_closed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_851_a_stored_plan_whose_wait_reads_a_stored_answer_before_its_mark_runs_once() {
+    // #851, row b: a plan whose run is stored (a live short wait), approved
+    // by a retry in this process in #851's order: the answer stored, the
+    // plan's wait reads the request and gives up its registration, then
+    // the mark. The wait finds no mark, so it ends as claimed elsewhere and
+    // notes its run stored; the retry then goes on as a stored run's retry
+    // does. The right end, as when the answer reaches the wait: the script
+    // runs under the plan once, the retry is asked about the run's call,
+    // and that call's retry gets the run's output; one refund, and one
+    // record of each decided request.
+    let setup = Setup::new(LIVE_WAIT);
+    let (child, client) = setup.serve("answer_stored,wait_closed").await;
+    let plan = input_required(once(&client, execute(PLANNED)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let approving = sent(&client, retry(execute(PLANNED), &state, approve()));
+    read_before_the_mark(&setup, "the plan's approval").await;
+    let state = asked_the_call(
+        approving.await.expect("task"),
+        "the plan's retry whose answer the wait read before its mark",
+    );
+    let done = finished(
+        once(&client, retry(execute(PLANNED), &state, approve())).await,
+        "the call's retry",
+    );
+    assert!(done.contains("refunded"), "{done}");
+    setup
+        .exactly_once(
+            1,
+            2,
+            "app_005_851_a_stored_plan_whose_wait_reads_a_stored_answer_before_its_mark_runs_once",
+        )
+        .await;
+    stop(child, client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_851_a_direct_calls_wait_that_reads_a_stored_answer_before_its_mark_goes_on_once() {
+    // #851, row c: a direct call (`call_tool`) asks, and a retry in this
+    // process approves it in #851's order: the answer stored, the call's
+    // wait reads the request and gives up its registration, then the mark.
+    // A direct call's wait acts on a decided request without asking
+    // whether it was answered here, so the call goes on with the answer:
+    // the retry gets its result, the refund made once, and one record of
+    // the decided request.
+    let setup = Setup::new(LIVE_WAIT);
+    let (child, client) = setup.serve("answer_stored,wait_closed").await;
+    let state = asked_the_call(once(&client, call_tool_refund()).await, "the direct call");
+    let approving = sent(&client, retry(call_tool_refund(), &state, approve()));
+    read_before_the_mark(&setup, "the direct call's approval").await;
+    let done = finished(
+        approving.await.expect("task"),
+        "the direct call's retry whose answer the wait read before its mark",
+    );
+    assert!(done.contains("refunded"), "{done}");
+    setup
+        .exactly_once(
+            1,
+            1,
+            "app_005_851_a_direct_calls_wait_that_reads_a_stored_answer_before_its_mark_goes_on_once",
+        )
+        .await;
+    stop(child, client).await;
+}
+
 // --- a batch's waits (criterion 2) ---------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

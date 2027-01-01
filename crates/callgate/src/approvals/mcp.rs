@@ -1515,6 +1515,8 @@ impl Approver {
             .await
         {
             Ok(()) => {
+                // The test stage `answer_stored` (#851): stored, not marked.
+                self.answer_stored().await;
                 self.answered(id);
                 crate::script::hold_if_asked("answer_taken").await;
                 Ok(Took::Stored)
@@ -3482,6 +3484,110 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(decided().await, "the retry's answer was not taken");
+        release.notify_one();
+        let answer = retrying.await.expect("task");
+        assert!(
+            text_of(&answer).contains("the script ran under the plan"),
+            "{answer:?}"
+        );
+    }
+
+    /// #851, row a: a live plan (no store of stored runs) approved by a
+    /// retry in this process, in the order the stage `answer_stored`
+    /// forces: the retry's answer is stored; the plan's wait reads the
+    /// request at its next poll, finds it decided on `mcp` and gives up its
+    /// registration; then the retry marks it. By rule 1 of #851 the answer
+    /// is the wait's, taken here: the script runs under the plan here, and
+    /// the retry gets its result. On `main` the wait finds no mark and ends
+    /// as claimed elsewhere, so no process runs the script.
+    ///
+    /// A fix whose wait does not give up its registration while a store is
+    /// in flight here is given 2 s, then the mark comes anyway.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_005_851_a_live_plan_whose_wait_reads_a_stored_answer_before_its_mark_runs_under_the_plan()
+     {
+        const SCRIPT: &str = "print(svc.refund(n=1))\n";
+        let (approver, _store) = approver(60_000);
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let planning = approver.clone();
+        let response = approver
+            .respond(&from, None, None, None, &NoRun, move |context| async move {
+                let answer = planning
+                    .ask_plan(crate::approvals::PlanAsk {
+                        run_id: "run_1",
+                        items: vec![plan_site()],
+                        summary: callgate_gate::approvals::PlanSummary {
+                            sites_total: 1,
+                            sites_shown: 1,
+                            unresolved: 0,
+                        },
+                        script: SCRIPT,
+                        client: Some(&context),
+                        suspend: None,
+                    })
+                    .await;
+                let text = match answer {
+                    crate::approvals::PlanAnswer::Approved { .. } => {
+                        "the script ran under the plan".to_owned()
+                    }
+                    other => format!("the plan ended {other:?}"),
+                };
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(text),
+                ]))
+            })
+            .await
+            .expect("a response");
+        let CallToolResponse::InputRequired(asked) = response else {
+            panic!("the plan was not asked: {response:?}");
+        };
+        let pending = approver.engine().pending(0).await.expect("read");
+        let [row] = pending.as_slice() else {
+            panic!("not one pending request: {pending:?}");
+        };
+        let approval_id = row.approval_id.clone();
+        assert!(
+            approver.waits_for(&approval_id),
+            "the plan's wait is not registered"
+        );
+        let held = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *lock(&approver.answer_stored_stage) = Some((held.clone(), release.clone()));
+        let state = asked.request_state.clone().expect("a requestState");
+        let retrying = {
+            let approver = approver.clone();
+            tokio::spawn(async move {
+                let responses = [(
+                    KEY.to_owned(),
+                    json!({"action": "accept",
+                    "content": {"answer": "approve"}}),
+                )]
+                .into_iter()
+                .collect();
+                let from = CallContext::new()
+                    .with_ask(ClientAsk::InputRequired)
+                    .with_retry(Retry { state, responses });
+                approver
+                    .respond(&from, Some(SCRIPT), None, None, &NoRun, |_| async {
+                        Ok(CallToolResult::success(Vec::new()))
+                    })
+                    .await
+                    .expect("a response")
+            })
+        };
+        // Stored, and not marked.
+        tokio::time::timeout(std::time::Duration::from_secs(5), held.notified())
+            .await
+            .expect("the retry's answer was not stored in 5 s");
+        *lock(&approver.answer_stored_stage) = None;
+        // The wait reads the request at its next poll (`POLL`) and gives
+        // up its registration.
+        for _ in 0..200 {
+            if !approver.waits_for(&approval_id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         release.notify_one();
         let answer = retrying.await.expect("task");
         assert!(

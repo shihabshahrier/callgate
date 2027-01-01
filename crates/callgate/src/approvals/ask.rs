@@ -335,6 +335,11 @@ pub(crate) struct Approver {
     /// second (S3 of the review of #431's fix).
     #[cfg(test)]
     pub(crate) sent_out_stage: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// The `answer_stored` stage in this process, for unit tests (#851):
+    /// when set, a retry whose answer was stored, before it marks the
+    /// answer as taken here, notifies the first and waits for the second.
+    #[cfg(test)]
+    pub(crate) answer_stored_stage: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 /// Whether a wait that has an answer goes on with it here: its run was
@@ -378,6 +383,8 @@ impl Approver {
             answered_here: Mutex::new(HashSet::new()),
             #[cfg(test)]
             sent_out_stage: Mutex::new(None),
+            #[cfg(test)]
+            answer_stored_stage: Mutex::new(None),
         }
     }
 
@@ -397,6 +404,30 @@ impl Approver {
                 release.notified().await;
             }
         }
+    }
+
+    /// The `answer_stored` stage (#851; `script.rs`, [`hold_if_asked`]): a
+    /// retry's answer is stored, and no wait of this process is marked as
+    /// answered here for it yet ([`answered`](Self::answered)).
+    ///
+    /// [`hold_if_asked`]: crate::script::hold_if_asked
+    pub(crate) async fn answer_stored(&self) {
+        crate::script::hold_if_asked("answer_stored").await;
+        #[cfg(test)]
+        {
+            let stage = lock(&self.answer_stored_stage).clone();
+            if let Some((held, release)) = stage {
+                held.notify_one();
+                release.notified().await;
+            }
+        }
+    }
+
+    /// Whether a wait for request `approval_id` is registered in this
+    /// process, for #851's rows.
+    #[cfg(test)]
+    pub(crate) fn waits_for(&self, approval_id: &str) -> bool {
+        lock(&self.waiting).contains_key(approval_id)
     }
 
     /// Asks clients that can answer too (`mcp` in `channels`).
@@ -946,6 +977,9 @@ impl Approver {
         let until = live.map(|live| live.until);
         let mut end = self.wait(registered, live, until).await;
         let here = registered.close();
+        // The test stage `wait_closed` (#851): the wait has read its
+        // request and given up its registration.
+        crate::script::hold_if_asked("wait_closed").await;
         if here && matches!(end, WaitEnd::ShortWaitOver) {
             // The answer was stored before `answered` marked it, so this
             // read finds the request decided.
