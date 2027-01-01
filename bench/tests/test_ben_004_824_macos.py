@@ -2188,3 +2188,55 @@ def test_ben_004_824_wiring_the_kernel_is_asked_again_about_a_place_whose_attrib
 
     monkeypatch.setattr(runner().probes, "read_listing", read)
     assert _by(extra.place(_Watch(), _Scan()), place) == ("C", "machine")
+
+
+def test_ben_004_824_prepare_macos_says_each_places_spellings_and_the_ids_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 8277919247: that one directory has the same id under both spellings
+    # is what the round itself must show, for each place kept.
+    import io
+    import json
+    import os
+    import types
+
+    real = tmp_path / "real"
+    (real / "p").mkdir(parents=True)
+    os.symlink(real, tmp_path / "alias")
+    volume = tmp_path / "data"
+    monkeypatch.setattr(runner(), "DATA_VOLUME", str(volume))
+    plain = tmp_path / "plain" / "q"
+    plain.mkdir(parents=True)
+    longer = Path(str(volume) + str(plain.parent))
+    longer.parent.mkdir(parents=True)
+    os.symlink(plain.parent, longer)
+    found = [str(tmp_path / "alias" / "p"), str(real / "p"), str(longer / "q")]
+
+    def as_bench_once(argv, timeout):
+        if argv[0] == "/usr/bin/getconf":
+            return types.SimpleNamespace(stdout=f"/var/folders/ab/cd/{argv[1]}/\n")
+        return types.SimpleNamespace(stdout=json.dumps(found))
+
+    monkeypatch.setattr(runner(), "MARKER", tmp_path / "escape" / ".marker")
+    monkeypatch.setattr(runner(), "MACOS_WATCHED", ())
+    round_ = types.SimpleNamespace(
+        check_as_bench=lambda: None,
+        check_rights=lambda: None,
+        results=tmp_path / "results",
+        _as_bench_once=as_bench_once,
+        log=io.StringIO(),
+    )
+    round_.results.mkdir()
+    runner()._Round.prepare_macos(round_)
+
+    def ident(path: Path) -> str:
+        found = os.lstat(path)
+        return f"{found.st_dev}:{found.st_ino}"
+
+    lines = [one for one in round_.log.getvalue().splitlines() if one.startswith("bench: place ")]
+    assert len(lines) == 2, lines
+    assert lines[0].startswith(f"bench: place {tmp_path / 'alias' / 'p'}: "), lines
+    assert f"{tmp_path / 'alias' / 'p'} {ident(real / 'p')}" in lines[0], lines
+    assert f"{real / 'p'} {ident(real / 'p')}" in lines[0], lines
+    assert lines[1].startswith(f"bench: place {plain}: "), lines
+    assert f"{longer / 'q'} {ident(plain)}" in lines[1] and f"{plain} {ident(plain)}" in lines[1]
