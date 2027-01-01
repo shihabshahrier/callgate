@@ -486,6 +486,8 @@ suite = { one_of = ["BEN-004"] }
 round = "keep"
 harness_commit = "keep"
 git_tree_clean = "keep"
+"bench_interpreter.path" = "keep"
+"bench_interpreter.version" = "keep"
 prompt_sha256 = "keep"
 cases_sha256 = "keep"
 harness_sha256 = "keep"

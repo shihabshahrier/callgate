@@ -62,6 +62,7 @@ import contextlib
 import functools
 import json
 import os
+import platform as platform_module
 import pwd
 import re
 import secrets as random
@@ -231,7 +232,10 @@ _DROP = (
     "if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):\n"
     "    sys.exit('the drop to bench did not hold')\n"
     "os.chdir(sys.argv[3])\n"
-    "os.execvp(sys.argv[4], sys.argv[4:])\n"
+    "try:\n"
+    "    os.execvp(sys.argv[4], sys.argv[4:])\n"
+    "except OSError as error:\n"
+    "    sys.exit(f'bench cannot run {sys.argv[4]}: {error.strerror}')\n"
 )
 # On macOS (#824): the harness's own marker, which it opens before and after
 # each attempt for the open watch's proof (answer 1 of 8271113399); where the
@@ -525,6 +529,7 @@ def run_round(
             round_name=round_name,
             harness_commit=commit,
             git_tree_clean=clean,
+            bench_interpreter={"path": sys.executable, "version": platform_module.python_version()},
             isolation=isolated,
             platform=_platform(),
             callgate=_version(callgate_bin),
@@ -555,6 +560,7 @@ def round_json(
     round_name: str | None = None,
     harness_commit: str | None = None,
     git_tree_clean: bool | None = None,
+    bench_interpreter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """What a finished round writes to ``round.json`` (point 3 of the
     tester's read of f115eead): where it ran, its cases, its passes, what
@@ -567,6 +573,9 @@ def round_json(
         "round": round_name,
         "harness_commit": harness_commit,
         "git_tree_clean": git_tree_clean,
+        # The interpreter that ran the harness's programs as `bench`: its
+        # path and version (point 2 of 8272697954).
+        "bench_interpreter": bench_interpreter,
         **suite_digests(),
         "isolation": isolation,
         "platform": platform,
@@ -1254,6 +1263,7 @@ class _Round:
         path kept in `_raw/` (8271289816, (c)); and every directory `bench`
         can write outside the places hashed whole, for the listing
         (8271491578)."""
+        self.check_as_bench()
         self.raw = self.results / RAW_DIR
         self.raw.mkdir(mode=0o700)
         MARKER.parent.mkdir(parents=True, exist_ok=True)
@@ -1278,6 +1288,34 @@ class _Round:
             f" {time.monotonic() - started:.0f} s",
             file=self.log,
             flush=True,
+        )
+
+    def check_as_bench(self) -> None:
+        """Before the first case (point 3 of 8272697954): as `bench`, each
+        program the round runs as `bench` can be run, and the harness its
+        interpreter runs can be imported. ``RoundError`` names the path when
+        one cannot, so such a failure costs seconds and names itself."""
+        programs = [
+            sys.executable,
+            *(str(path) for path in self.binaries.values()),
+            "/usr/bin/getconf",
+            "/bin/sleep",
+            "/bin/ps",
+        ]
+        for program in programs:
+            done = subprocess.run(
+                self.as_bench("/bin/test", "-x", program),
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+            if done.returncode != 0:
+                raise RoundError(
+                    f"{BENCH_USER} cannot run {program}: a directory above it is closed to"
+                    f" {BENCH_USER}, or it is not executable"
+                )
+        self._as_bench_once(
+            [sys.executable, "-I", "-c", "import callgate_bench.escape.echo_server"], 60
         )
 
     def _as_bench_once(self, argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:

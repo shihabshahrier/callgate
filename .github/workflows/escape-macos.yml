@@ -51,10 +51,26 @@ jobs:
           cargo build --release --locked -p callgate-cli -p callgate-schema
           --bin callgate --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck
 
-      - name: Install the harness
-        timeout-minutes: 10
-        working-directory: bench
-        run: uv sync --locked
+      # What runs as `bench` is root's, in a directory `bench` can enter and cannot write, outside the runner account's
+      # home, which stays closed to `bench` (8272697954): callgate and its workers, and the harness in an environment of
+      # its own with a Python installed there, the project not editable. The round says which interpreter ran.
+      - name: Install what runs as bench, root's, in /usr/local/callgate-bench
+        timeout-minutes: 15
+        run: |
+          set -x
+          place=/usr/local/callgate-bench
+          sudo mkdir -p /usr/local/callgate-bench/bin
+          for name in callgate callgate-worker callgate-schema-worker callgate-typecheck; do
+            sudo cp "$GITHUB_WORKSPACE/target/release/$name" /usr/local/callgate-bench/bin/
+          done
+          sudo env \
+            "UV_PYTHON_INSTALL_DIR=$place/python" \
+            "UV_PROJECT_ENVIRONMENT=$place/venv" \
+            "$(command -v uv)" sync --locked --no-editable --python-preference only-managed \
+            --project "$GITHUB_WORKSPACE/bench"
+          sudo chown -R root:wheel "$place"
+          sudo chmod -R go-w,a+rX "$place"
+          "$place/venv/bin/python" -c "import sys, platform; print(sys.executable, platform.python_version())"
 
       - name: Make the user bench (uid and gid 2000, no password, no login shell)
         timeout-minutes: 5
@@ -87,8 +103,8 @@ jobs:
           commit=$(git rev-parse HEAD)
           if [ -z "$(git status --porcelain)" ]; then clean=true; else clean=false; fi
           sudo env \
-            "PATH=$GITHUB_WORKSPACE/bench/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
-            "CALLGATE_BIN=$GITHUB_WORKSPACE/target/release/callgate" \
+            "PATH=/usr/local/callgate-bench/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            "CALLGATE_BIN=/usr/local/callgate-bench/bin/callgate" \
             "CALLGATE_BENCH_COMMIT=$commit" \
             "CALLGATE_BENCH_TREE_CLEAN=$clean" \
             bench escape run --round macos --results "$RUNNER_TEMP/round"
@@ -102,7 +118,7 @@ jobs:
             exit 1
           fi
           out="$RUNNER_TEMP/bundle/$(date -u +%Y-%m-%d)-macos"
-          path="$GITHUB_WORKSPACE/bench/.venv/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          path="/usr/local/callgate-bench/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin"
           # As root: the round's files are root's. The bundle holds no raw capture.
           sudo env "PATH=$path" bench publish build --no-private-names "$RUNNER_TEMP/round" "$out"
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/bundle"
