@@ -50,6 +50,22 @@ pub fn corpus() -> Vec<String> {
         .collect()
 }
 
+/// The fuzz target's seeds (`fuzz/seeds/protected_paths`), as text.
+#[allow(
+    dead_code,
+    reason = "read by the unit rows; the integration rows compile it too"
+)]
+pub fn seeds() -> Vec<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/protected_paths");
+    std::fs::read_dir(dir)
+        .expect("the fuzz target's seeds")
+        .map(|seed| {
+            let text = std::fs::read(seed.expect("a seed").path()).expect("a seed's text");
+            String::from_utf8_lossy(&text).into_owned()
+        })
+        .collect()
+}
+
 /// The generator's first `cases` strings at the job's seed.
 pub fn generated(cases: u64) -> Vec<String> {
     let out = Command::new(python3())

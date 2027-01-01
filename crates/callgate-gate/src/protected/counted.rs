@@ -6,9 +6,6 @@
 //! and the fuzz target's seeds, under several setups, since a path's work is
 //! that of its base and its token together.
 
-// Rows read the corpus from disk; the check itself reads none.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
-
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -17,6 +14,10 @@ use serde_json::{Value, json};
 use super::{ADDED, FIRST_COUNT, PASSES, Pass, ProtectedPaths, READ, Units};
 use crate::{ArgumentCheck, PathCheck as _};
 
+// Test code, as this whole file is: said here too, since the check of the
+// crate's sources for I/O (`gat_003_…`) reads each file alone.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #[path = "../../tests/it/protected_strings.rs"]
 mod protected_strings;
 
@@ -89,14 +90,7 @@ fn setups() -> Vec<(&'static str, ProtectedPaths)> {
 fn strings() -> Vec<String> {
     let mut strings = protected_strings::corpus();
     strings.extend(protected_strings::generated(protected_strings::BATCH));
-    let seeds = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../fuzz/seeds/protected_paths"
-    );
-    for seed in std::fs::read_dir(seeds).expect("the fuzz target's seeds") {
-        let text = std::fs::read(seed.expect("a seed").path()).expect("a seed's text");
-        strings.push(String::from_utf8_lossy(&text).into_owned());
-    }
+    strings.extend(protected_strings::seeds());
     let repeated: Vec<String> = strings
         .iter()
         .step_by(50)
@@ -247,7 +241,7 @@ fn gat_002_815_the_count_runs_over_the_whole_call() {
 #[test]
 fn gat_002_815_the_units_follow_the_setup() {
     let setups = setups();
-    let text = json!("100% a/b,c/../d ~/e dev/x;y=proc/z");
+    let text = json!("100% a/b,c/../d ~/e% dev/x;y=proc/z");
     let units: Vec<(&str, u64)> = setups
         .iter()
         .map(|(setup, paths)| (*setup, whole(paths, &text).0))
