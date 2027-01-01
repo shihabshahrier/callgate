@@ -153,6 +153,21 @@ These dependencies are outside the wide groups:
 
 None of these is listed under `ignore`, which would stop its version updates altogether. GitHub's documentation says that `ignore` applies to security updates as well ([Controlling which dependencies are updated by Dependabot](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/manage-your-dependency-security/controlling-dependencies-updated)), and none of these may lose its security update. A group for version updates does not group security updates, and neither the cooldown nor that limit applies to them ([Dependabot options reference](https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference)).
 
+#### How an update lands
+
+A Dependabot pull request is the signal for an update, not the change that lands (#835). Its lock is resolved to the newest releases that match, past the cooldown that chose the versions it names; it does not regenerate `THIRD-PARTY-NOTICES`; and a duplicate it brings has no entry in `deny.toml`. So a builder takes its updates into a train:
+
+1. **One pull request from `main`**, which may take the month's proposals together. Each crate the bot named is moved with `cargo update -p <crate> --precise <version>`, so nothing else moves. Every release the lock changes is at least 7 days old when the commit is made: a newer one that comes with it (a crate's own dependency at its newest) is set back to one that is. The pull request lists each changed crate with its publication date on crates.io.
+2. **The checks of the lock:** `cargo deny check` passes, each new duplicate having its `skip` entry with a reason, or the crate that brings it staying back; `THIRD-PARTY-NOTICES` is regenerated (`cargo xtask package notices`), and `cargo xtask package notices --check` passes.
+3. **The reads:** the reviewer reads the new versions. A change in a release that callgate's use rests on is named in the pull request with the rows that hold that use, and the run includes every platform job those rows run on.
+4. **The bot's pull request is closed** with a comment naming the train.
+
+A bench or uv update lands the same way, with its own lock and checks.
+
+#### A proposal that cannot be taken yet
+
+Some proposals cannot be taken when they come: the `ruff_*` and `salsa*` families until #836, and the bench's groups while a declared measured round has not run (#12). No setting in `dependabot.yml` but `ignore` holds back the version updates of chosen dependencies. `cooldown`, which reaches version updates only, gives the dependencies it includes one wait, or one each for major, minor and patch updates, of at most 90 days, and then proposes them; it cannot hold a family until an issue is done. `open-pull-requests-limit: 0` stops every version update of the ecosystem. GitHub's documentation does not say whether `allow` or `versioning-strategy` leave security updates alone. So the file stays as it is. Such a proposal is left open, with a comment naming what it waits for, and it is not closed by hand; when that has happened, a train takes it and it is closed naming the train. While it is open it counts toward `open-pull-requests-limit`.
+
 ## Repository hardening
 
 | Setting | Value |
