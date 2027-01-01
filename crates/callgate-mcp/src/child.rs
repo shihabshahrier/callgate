@@ -38,8 +38,9 @@ pub(crate) struct ChildTransport {
     /// Whether the transport closed (and waited for the server).
     closed: bool,
     transport: AsyncRwTransport<RoleClient, Lines<ChildStdout>, ChildStdin>,
-    /// The server's name and its connection's record of refused answers,
-    /// for what is refused after rmcp's parse (#742).
+    /// The server's name, and its connection's record of refused answers:
+    /// for what is refused after rmcp's parse (#742), and the name for the
+    /// log line of its process's end (#736).
     server: String,
     oversized: Arc<Oversized>,
 }
@@ -104,6 +105,9 @@ impl ChildTransport {
             self.leader.kill();
             self.leader.reap(EXIT_WAIT).await;
         }
+        // The last thing of the transport's: rmcp's task returns after it,
+        // and only then is the connection closed (#736).
+        tracing::debug!(server = %self.server, "the server's process ended");
         Ok(())
     }
 }

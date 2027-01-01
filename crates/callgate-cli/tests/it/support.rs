@@ -964,3 +964,34 @@ pub(crate) async fn until_let_go(dir: &Path, run_id: &str) {
     }
     eprintln!("#589 let go after {} ms", began.elapsed().as_millis());
 }
+
+/// `CALLGATE_LOG` for a `serve` whose servers' ends a test waits for
+/// ([`server_ended`]).
+pub const SERVER_ENDS_LOG: &str = "info,callgate_mcp::child=debug";
+
+/// How often the log at `log` says that `server`'s process ended.
+pub fn server_ends(log: &std::path::Path, server: &str) -> usize {
+    std::fs::read_to_string(log)
+        .expect("serve's log")
+        .lines()
+        .filter(|line| line.contains("the server's process ended") && line.contains(server))
+        .count()
+}
+
+/// Waits until callgate has seen `server`'s process end once more than
+/// `before`, so that its next request starts the server again. Before that,
+/// a call may go to the connection that is ending, and is answered
+/// `server_unavailable` (#736). The event comes just before rmcp's task
+/// returns and closes the connection, with nothing awaited between; nothing
+/// tells a test of the return itself. The bound only ends a hung run.
+pub async fn server_ended(log: &std::path::Path, server: &str, before: usize) {
+    let began = std::time::Instant::now();
+    while server_ends(log, server) <= before {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(120),
+            "callgate did not see {server}'s process end within 120 s:\n{}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}

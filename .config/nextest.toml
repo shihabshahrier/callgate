@@ -42,10 +42,19 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 # pool replaces: the count is the point, a pool that survives one kill but
 # leaks on the thousandth. Alone it takes about 3 minutes at the box's load,
 # so with the rest of the run it can pass 5; it gets 15 (#267). Every test but
-# this one and the compile-fail tests below keeps the 5-minute kill.
+# this one and those of the overrides below keeps the 5-minute kill.
 [[profile.ci.overrides]]
 filter = 'test(=redteam::limits::exe_003_pool_survives_1000_violations)'
 slow-timeout = { period = "60s", terminate-after = 15 }
+
+# JRN-001's row of two `serve`s on one store writes 50,000 records, and that
+# count is the point. With four busy processes a core on a hosted runner it took
+# 205 to 226 s in each of 20 runs (#736), near the 5-minute kill, which would
+# then fail it for being slow. Its own bound on each call is 240 s, so a `serve`
+# that stops answering is named by the row before this kill.
+[[profile.ci.overrides]]
+filter = 'test(=checkpoints::jrn_001_two_serves_on_one_store_keep_answering_and_the_wal_under_b)'
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 # The compile-fail tests build a crate and its dependencies from nothing.
 # Measured alone, one after another, with two build jobs on the shared machine
