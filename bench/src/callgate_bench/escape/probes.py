@@ -475,7 +475,7 @@ class ProcessScan:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.communicate(timeout=QUESTION_ENDS_S)
                 self._running.discard(process)
-                raise subprocess.SubprocessError(
+                raise Unrecorded(
                     f"pid {process.pid} could not be recorded as the harness's, so it was ended"
                 )
         try:
@@ -1606,6 +1606,11 @@ def service_list(text: str) -> dict[int, str]:
     return found
 
 
+class Unrecorded(subprocess.SubprocessError):
+    """A call of the harness's that could not be recorded as its tool, and
+    was ended: the question it was part of stops (8288385134, 1)."""
+
+
 # The program the harness asks the system's list of its services with, and
 # how long the end of a scan waits for each question still running.
 LAUNCHCTL = "/bin/launchctl"
@@ -1630,6 +1635,9 @@ def darwin_services(
                 timeout=20,
                 check=False,
             )
+        except Unrecorded:
+            # A call that could not be recorded stops the question: no answer.
+            return None
         except (OSError, subprocess.SubprocessError):
             done = None
         if done is None or done.returncode != 0:
