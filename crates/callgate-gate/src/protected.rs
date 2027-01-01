@@ -363,10 +363,14 @@ impl ProtectedPaths {
         std::iter::once(folded)
             .chain(slashed.as_deref())
             .any(|text| {
-                // Collapsing changes only text with `//` or `/./`.
-                holds_link(text)
-                    || ((text.contains("//") || text.contains("/./"))
-                        && holds_link(&collapsed(text)))
+                // Every link holds `proc/` or `dev/`; collapsing joins no
+                // letters and keeps the `/` after them (#814, E1). It
+                // changes only text with `//` or `/./`.
+                let linked = text.contains("proc/") || text.contains("dev/");
+                (linked
+                    && (holds_link(text)
+                        || ((text.contains("//") || text.contains("/./"))
+                            && holds_link(&collapsed(text)))))
                     || self.resolves_to_link(text)
             })
     }
@@ -389,13 +393,7 @@ impl ProtectedPaths {
         // only, as a reader that strips them cuts, keeping `=` or `,` inside
         // a path (`'/dev/=/../fd`).
         let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
-        let mut distinct = BTreeSet::new();
-        let tokens = text
-            .split(move |c: char| c.is_whitespace() || separator(c))
-            .chain(text.split(separator))
-            .chain(text.split(QUOTES))
-            .filter(move |token| !token.is_empty() && distinct.insert(*token));
-        std::iter::once(text).chain(tokens).any(|form| {
+        let resolves = |form: &str| {
             let mut paths = Vec::new();
             if let Some(rest) = without_scheme(form) {
                 paths.push(if rest.starts_with('/') {
@@ -415,6 +413,80 @@ impl ProtectedPaths {
                     || starts_with_link(&lexical(&url_lexical(path)))
                     || passes_a_link(path)
             })
+        };
+        // From a working directory that starts at `proc` or `dev`, or holds a
+        // `%`, any form may resolve to a link, the text whole too when nothing
+        // is left of it (from `/proc/1/cwd` the empty path is `/proc/1/cwd`):
+        // every form is read.
+        if self.links_from_any_form() {
+            let mut distinct = BTreeSet::new();
+            let tokens = text
+                .split(move |c: char| c.is_whitespace() || separator(c))
+                .chain(text.split(separator))
+                .chain(text.split(QUOTES))
+                .filter(move |token| !token.is_empty() && distinct.insert(*token));
+            return std::iter::once(text).chain(tokens).any(resolves);
+        }
+        // Otherwise only a form that holds `proc/`, `dev/` or `%` can (#814,
+        // E1): the paths are split on `/` alone, and their components kept,
+        // dropped or popped whole, so a link's `proc` or `dev` is a component
+        // written in the form with another after it, and only a `%` decodes
+        // into one. None of the three cuts cuts at `/`, `%` or a letter, so
+        // each such form is the text or the token around one of those in each
+        // cut, found from it, once per cut.
+        let mut marks: Vec<(usize, usize)> = ["proc/", "dev/", "%"]
+            .iter()
+            .flat_map(|mark| {
+                text.match_indices(mark)
+                    .map(|(at, found)| (at, at + found.len()))
+            })
+            .collect();
+        if marks.is_empty() {
+            return false;
+        }
+        marks.sort_unstable();
+        if resolves(text) {
+            return true;
+        }
+        let mut distinct = BTreeSet::from([text]);
+        let cuts: [&dyn Fn(char) -> bool; 3] = [
+            &|c: char| c.is_whitespace() || separator(c),
+            &separator,
+            &|c: char| QUOTES.contains(&c),
+        ];
+        for cut in cuts {
+            let mut last_end = 0;
+            for &(start, end) in &marks {
+                // A mark inside the last token read is in that token.
+                if start < last_end {
+                    continue;
+                }
+                let from = text[..start]
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, c)| cut(c))
+                    .map_or(0, |(at, c)| at + c.len_utf8());
+                let to = text[end..].find(cut).map_or(text.len(), |at| end + at);
+                last_end = to;
+                let token = &text[from..to];
+                if !token.is_empty() && distinct.insert(token) && resolves(token) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether rule 4 reads every form (#814, E1): a working directory, of
+    /// all callgate knows when the check runs, `working_in`'s too, starts at
+    /// `proc` or `dev`, or holds a `%`.
+    fn links_from_any_form(&self) -> bool {
+        self.work_dirs.iter().any(|dir| {
+            dir.contains('%')
+                || matches!(
+                    dir.split('/').find(|part| !part.is_empty()),
+                    Some("proc" | "dev")
+                )
         })
     }
 
