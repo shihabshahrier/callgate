@@ -54,12 +54,13 @@ enum Start {
     NeedsFile(&'static str),
 }
 
-/// A server for a [`Setup`]: its name, how long it holds each listing, and
-/// how it starts.
+/// A server for a [`Setup`]: its name, how long it holds each listing, how
+/// it starts, and any more fields of its scenario (an object, or `null`).
 struct Spec {
     name: &'static str,
     list_delay_ms: Option<u64>,
     start: Start,
+    more: Value,
 }
 
 fn server(name: &'static str, list_delay_ms: Option<u64>) -> Spec {
@@ -67,6 +68,15 @@ fn server(name: &'static str, list_delay_ms: Option<u64>) -> Spec {
         name,
         list_delay_ms,
         start: Start::Direct,
+        more: Value::Null,
+    }
+}
+
+/// [`server`] with no delay and `more` in its scenario (#848).
+fn server_with(name: &'static str, more: Value) -> Spec {
+    Spec {
+        more,
+        ..server(name, None)
     }
 }
 
@@ -77,8 +87,8 @@ fn marker(n: u32) -> String {
 }
 
 /// The scenario of server `name`: one tool, `lookup`, that answers
-/// "`<name>` found".
-fn scenario(name: &str, list_delay_ms: Option<u64>) -> Scenario {
+/// "`<name>` found", with the fields of `more` (an object) added.
+fn scenario(name: &str, list_delay_ms: Option<u64>, more: &Value) -> Scenario {
     let mut definition = json!({
         "name": name,
         "tools": [{"name": "lookup", "description": format!("Looks up {name} records."),
@@ -87,6 +97,11 @@ fn scenario(name: &str, list_delay_ms: Option<u64>) -> Scenario {
     });
     if let Some(ms) = list_delay_ms {
         definition["list_delay_ms"] = json!(ms);
+    }
+    if let Value::Object(more) = more {
+        for (key, value) in more {
+            definition[key] = value.clone();
+        }
     }
     Scenario::from_json(&definition.to_string()).expect("a valid scenario")
 }
@@ -106,7 +121,7 @@ impl Setup {
         let mut mocks = Vec::new();
         let mut wrapped: Vec<(&'static str, Scenario)> = Vec::new();
         for spec in specs {
-            let scenario = scenario(spec.name, spec.list_delay_ms);
+            let scenario = scenario(spec.name, spec.list_delay_ms, &spec.more);
             let mock = StdioMock::new(&scenario);
             let quoted: Vec<String> = std::iter::once(mock.program().display().to_string())
                 .chain(mock.args().iter().cloned())
@@ -443,6 +458,169 @@ async fn con_001_a_first_call_during_the_load_waits_for_the_slowest_not_the_sum(
     );
 }
 
+/// #848: `serve` with the load's task for `held` held before it takes that
+/// server's guard (`load_guard.<held>`), and the load held once it has
+/// ended (`load_ended`). `search_tools` is sent while the load's task is
+/// held, so the call's own task takes `held`'s guard and lists it, and the
+/// call is answered. Then the load's task is let go. Returns once the load
+/// has ended: the child, the client, the call's answer, `held`'s listings
+/// when the call was answered, and the hold's directory.
+async fn first_call_lists_before_the_load(
+    setup: &Setup,
+    held: &str,
+) -> (Child, Client, Value, usize, std::path::PathBuf) {
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's directory");
+    let hook = format!("hold:load_guard.{held},load_ended:{}", hold.display());
+    let (child, client, _) = setup.serve(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let waited = hold.join(format!("load_guard.{held}-held"));
+    assert!(
+        wait_for_file(&waited, LOAD_LIMIT).await,
+        "the load's task for {held} was not held before its guard: {}",
+        setup.stderr()
+    );
+    assert_eq!(
+        setup.listings(held),
+        0,
+        "{held} was listed while the load's task for it was held"
+    );
+    let found = call(&client, "search_tools", json!({"query": "lookup"})).await;
+    let by_the_call = setup.listings(held);
+    std::fs::write(hold.join(format!("load_guard.{held}-release")), "").expect("release");
+    assert!(
+        wait_for_file(&hold.join("load_ended-held"), LOAD_LIMIT).await,
+        "the load did not end: {}",
+        setup.stderr()
+    );
+    (child, client, found, by_the_call, hold)
+}
+
+/// Waits at most `within` for `path` to exist; whether it does.
+async fn wait_for_file(path: &Path, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while !path.exists() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    true
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_848_the_load_lists_no_server_a_first_call_listed_before_its_turn() {
+    // #848, row a (ruling 8285983577): the first call's task takes `s2`'s
+    // guard before the load's task for `s2` does, which the hook
+    // `load_guard.s2` forces: the call lists `s2` itself and is answered.
+    // The load's task then finds the call's listing of `s2`, kept after the
+    // load's look at `s2`'s epoch now, and takes it: it lists nothing. The
+    // listings say `ttlMs` 0, so the call's listing is not fresh; on `main`
+    // the load listed `s2` a second time (the hosted failure of
+    // `con_001_a_first_call_during_the_load_waits_for_the_slowest_not_the_sum`
+    // in run 53160523382).
+    let ttl0 = json!({"list_result": {"ttlMs": 0}});
+    let setup = Setup::new(
+        "code",
+        vec![
+            server_with("s1", ttl0.clone()),
+            server_with("s2", ttl0.clone()),
+            server_with("s3", ttl0),
+        ],
+        "",
+        "",
+    );
+    let (child, client, found, by_the_call, hold) =
+        first_call_lists_before_the_load(&setup, "s2").await;
+    let listed: Vec<usize> = ["s1", "s2", "s3"]
+        .iter()
+        .map(|n| setup.listings(n))
+        .collect();
+    std::fs::write(hold.join("load_ended-release"), "").expect("release");
+    stop(child, client).await;
+    assert_found(&found, &["s1", "s2", "s3"]);
+    assert_eq!(by_the_call, 1, "the call did not list s2 itself");
+    assert_eq!(
+        listed,
+        vec![1, 1, 1],
+        "each server listed once: the load listed s2 again after the first call had listed it"
+    );
+}
+
+#[rstest::rstest]
+#[case::out_of_date_at_once(0, 1)]
+#[case::fresh(600_000, 0)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_848_after_the_load_took_a_first_calls_listing_the_next_request_keeps_its_time(
+    #[case] ttl_ms: u64,
+    #[case] listed_again: usize,
+) {
+    // #848, row b (rule 2 of 8285983577): the load takes the first call's
+    // listing of `s2` and gives it no use, so the next request has the
+    // ordinary rules: with `ttlMs` 0 it lists `s2` once more, and with a
+    // fresh listing it lists nothing. No request is served a listing out
+    // of its time.
+    let ttl = json!({"list_result": {"ttlMs": ttl_ms}});
+    let setup = Setup::new(
+        "code",
+        vec![
+            server_with("s1", ttl.clone()),
+            server_with("s2", ttl.clone()),
+            server_with("s3", ttl),
+        ],
+        "",
+        "",
+    );
+    let (child, client, found, _, hold) = first_call_lists_before_the_load(&setup, "s2").await;
+    let before = setup.listings("s2");
+    let next = call(&client, "search_tools", json!({"query": "lookup"})).await;
+    let after = setup.listings("s2");
+    std::fs::write(hold.join("load_ended-release"), "").expect("release");
+    stop(child, client).await;
+    assert_found(&found, &["s1", "s2", "s3"]);
+    assert_found(&next, &["s1", "s2", "s3"]);
+    assert_eq!(
+        after - before,
+        listed_again,
+        "with `ttlMs` {ttl_ms}, the next request listed s2 {} times (listings {before} before it, \
+         {after} after)",
+        after - before
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_848_the_load_lists_a_server_whose_epoch_moved_after_a_first_calls_listing() {
+    // #848, row c (rule 1 of 8285983577): the same order, but `s2` sends
+    // `notifications/tools/list_changed` before each listing result, so its
+    // epoch moves after the first call's listing was taken and before the
+    // load's turn. That listing is out of date, fresh `ttlMs` or not: the
+    // load lists `s2` itself.
+    let fresh = json!({"list_result": {"ttlMs": 600_000}});
+    let setup = Setup::new(
+        "code",
+        vec![
+            server_with("s1", fresh.clone()),
+            server_with(
+                "s2",
+                json!({"list_result": {"ttlMs": 600_000}, "list_changed_with_each_listing": true}),
+            ),
+            server_with("s3", fresh),
+        ],
+        "",
+        "",
+    );
+    let (child, client, found, by_the_call, hold) =
+        first_call_lists_before_the_load(&setup, "s2").await;
+    let listed = setup.listings("s2");
+    std::fs::write(hold.join("load_ended-release"), "").expect("release");
+    stop(child, client).await;
+    assert_found(&found, &["s1", "s2", "s3"]);
+    assert_eq!(by_the_call, 1, "the call did not list s2 itself");
+    assert_eq!(
+        listed, 2,
+        "s2 listed {listed} times: after its epoch moved, the load did not list it once more"
+    );
+}
+
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_001_no_call_is_decided_on_a_partial_catalog(
@@ -566,6 +744,7 @@ async fn con_001_a_server_that_fails_at_the_load_is_reported_at_its_first_call()
                 name: "gone",
                 list_delay_ms: None,
                 start: Start::NeedsFile("fixed"),
+                more: Value::Null,
             },
         ]
     };
@@ -667,6 +846,7 @@ async fn con_001_stopping_during_the_load_leaves_no_server(#[case] how: &str) {
             name,
             list_delay_ms: Some(60_000),
             start: Start::LeavesSleep(mark.clone()),
+            more: Value::Null,
         })
         .collect();
     let setup = Setup::new("code", specs, "", "");
@@ -750,6 +930,7 @@ async fn con_001_a_server_started_at_the_load_that_crashes_later_is_reaped_at_in
                 name: "gone",
                 list_delay_ms: None,
                 start: Start::NeedsFile("fixed"),
+                more: Value::Null,
             },
         ],
         "",
@@ -1106,6 +1287,7 @@ async fn con_001_a_start_that_ends_at_the_sweep_leaves_no_server(
             name: "s1",
             list_delay_ms: Some(60_000),
             start,
+            more: Value::Null,
         }],
         "",
         "",

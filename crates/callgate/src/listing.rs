@@ -904,6 +904,12 @@ impl Listings {
             let owner = principal.to_owned();
             let cap = self.cap;
             listing.spawn(async move {
+                // #848 (test-hooks builds only): the load's task for this
+                // server held before it takes the server's guard, so a test
+                // can have a request list the server first.
+                if quiet {
+                    crate::script::hold_load_before_guard(&server).await;
+                }
                 // Held until this listing is kept: one listing of a server
                 // at a time.
                 let held = match one {
@@ -1108,6 +1114,7 @@ impl Listings {
     /// call that needs it, which reports it.
     pub(crate) async fn load(&self) {
         let _ = self.catalog_quietly(true).await;
+        crate::script::hold_if_asked("load_ended").await;
     }
 
     /// [`catalog`](Self::catalog); `quiet`: a failure is logged at `debug`.

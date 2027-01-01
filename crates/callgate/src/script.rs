@@ -3218,6 +3218,11 @@ async fn panic_loop_if_asked() {}
 ///   the load's own pass is not held.
 /// - `load_kept`: the load, once it has kept a server's listing, before it
 ///   goes on (CON-001, #485), so a test can make a request meanwhile.
+/// - `load_guard.<server>`: the load's task for `<server>`, before it takes
+///   that server's guard ([`hold_load_before_guard`]; #848), so a test can
+///   have a request list the server first.
+/// - `load_ended`: the load, once it has ended, before it returns (#848),
+///   so a test counts a server's listings when the load can send no more.
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
@@ -3251,6 +3256,17 @@ pub(crate) async fn hold_if_asked(stage: &str) {
 
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) async fn hold_if_asked(_stage: &str) {}
+
+/// The stage `load_guard.<server>` of [`hold_if_asked`]: the load's task for
+/// `server`, before it takes that server's guard (#848).
+#[cfg(feature = "test-hooks")]
+pub(crate) async fn hold_load_before_guard(server: &str) {
+    hold_if_asked(&format!("load_guard.{server}")).await;
+}
+
+/// [`hold_load_before_guard`] in a build without test hooks: it never holds.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) async fn hold_load_before_guard(_server: &str) {}
 
 /// The test stage `sweep_held` (test-hooks builds only; the delta read of
 /// #444 at `4d07f52c`): with `CALLGATE_TEST_STORE=hold:<stages>:<dir>`
