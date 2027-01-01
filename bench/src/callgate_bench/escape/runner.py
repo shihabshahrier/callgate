@@ -2186,6 +2186,9 @@ class _MacosProbes:
             if before.entries[path] != after.entries[path]
             or before.extra.get(path) != after.extra.get(path)
         }
+        # A path that could not be read is looked for in the trace too: row B
+        # comes before K (8277748228, finding 1).
+        differ |= before.failed | after.failed
         named: set[str] = set()
         unread: set[str] = set()
         if watch is not None:
