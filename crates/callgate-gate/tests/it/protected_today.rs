@@ -20,79 +20,13 @@
 #[allow(dead_code)]
 mod today;
 
-use std::path::Path;
-use std::process::{Command, Stdio};
-
 use callgate_gate::ProtectedPaths;
 
 use super::protected_readers::readers::{DIRS, FILES, HOME};
+use super::protected_strings::{BATCH, corpus, generated};
 
-/// The job's seed, number of cases and batch (`xtask/src/protected_diff.rs`
-/// and the defaults of `differential.py`).
-const SEED: u64 = 309;
+/// The job's number of cases (`xtask/src/protected_diff.rs`).
 const CASES: u64 = 100_000;
-const BATCH: u64 = 20_000;
-
-/// Prints `gen`'s strings as the job draws them, one JSON string a line.
-const GENERATE: &str = r#"
-import json, random, sys
-sys.path.insert(0, sys.argv[1])
-import differential
-seed, cases, batch = int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
-total = 0
-while total < cases:
-    r = random.Random(seed * 1_000_003 + total)
-    for _ in range(batch):
-        sys.stdout.write(json.dumps(differential.gen(r)) + "\n")
-    total += batch
-"#;
-
-/// The directory of the differential, `fuzz/rv309b`.
-fn differential_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/rv309b")
-}
-
-/// `python3` on `PATH`; the row fails when there is none.
-fn python3() -> std::path::PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("python3"))
-        .find(|path| path.is_file())
-        .expect("python3 on PATH")
-}
-
-/// The corpus of earlier misses.
-fn corpus() -> Vec<String> {
-    let path = differential_dir().join("misses.jsonl");
-    let text = std::fs::read_to_string(&path).expect("the corpus of earlier misses");
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let case: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
-            case["case"].as_str().expect("a case").to_owned()
-        })
-        .collect()
-}
-
-/// The generator's first `cases` strings at the job's seed.
-fn generated(cases: u64) -> Vec<String> {
-    let out = Command::new(python3())
-        .arg("-I")
-        .arg("-c")
-        .arg(GENERATE)
-        .arg(differential_dir())
-        .args([SEED, cases, BATCH].map(|n| n.to_string()))
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("python3 runs");
-    assert!(out.status.success(), "the generator failed: {}", out.status);
-    let strings: Vec<String> = String::from_utf8(out.stdout)
-        .expect("UTF-8")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("a JSON string"))
-        .collect();
-    assert_eq!(strings.len() as u64, cases, "the generator's count");
-    strings
-}
 
 /// Both checks, built from the same paths.
 struct Both {
