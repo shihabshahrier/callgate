@@ -9634,7 +9634,7 @@ mod tests {
                 None,
             )
         };
-        let pad = |len: usize| json!({"pad": "a%b c/state ".repeat(len / 12 + 1)[..len]});
+        let pad = |len: usize| json!({"pad": "quartz%state/".repeat(len / 13 + 1)[..len]});
         let units = |paths: &callgate_gate::ProtectedPaths, len| {
             let units = callgate_gate::protected::Units::up_to(u64::MAX);
             assert_eq!(paths.named_within(&pad(len), &units), Some(false));
@@ -9651,6 +9651,12 @@ mod tests {
                 under = middle;
             }
         }
+        let (near, beyond) = (units(&many, under), units(&many, over));
+        // One byte can make a path, which is held against each directory.
+        assert!(
+            beyond - near < COUNT / 50,
+            "{near} and {beyond} units: the pair is no edge"
+        );
         assert!(units(&few, over) < COUNT, "the first read ends under it");
         for (len, refused) in [(under, false), (over, true)] {
             let rules = [("refunds", "true", "ask")];

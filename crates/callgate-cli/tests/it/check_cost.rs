@@ -36,8 +36,10 @@ pub const COUNT: u64 = 3_000_000;
 const _: () = assert!(COUNT > SECOND_COUNT);
 
 /// What the texts repeat. It names no protected path, and no character in it
-/// is escaped in a Python literal.
-const PIECE: &str = "a%b c/state ";
+/// is escaped in a Python literal. Its check costs more with every byte, so
+/// the texts next to the count cost what it says; that of a text whose cost
+/// jumps at the end of a word does not.
+const PIECE: &str = "q%z/";
 
 /// The code of the refusal.
 pub const CODE: &str = "arguments_too_costly";
@@ -94,12 +96,13 @@ fn protected(dir: &Path, secrets: Option<&str>) -> callgate_gate::ProtectedPaths
 /// the other holds that `serve`'s edge is there.
 pub fn a_byte_apart(dir: &Path, secrets: Option<&str>) -> (usize, usize) {
     let paths = protected(dir, secrets);
-    let past = |len: usize| {
+    let cost = |len: usize| {
         let units = Units::up_to(u64::MAX);
         let named = paths.named_within(&json!({"pad": pad(len)}), &units);
         assert_eq!(named, Some(false), "the text names a protected path");
-        units.done() > COUNT
+        units.done()
     };
+    let past = |len: usize| cost(len) > COUNT;
     let (mut under, mut over) = (1, 1 << 20);
     assert!(!past(under) && past(over), "1 byte and 1 MiB");
     while over - under > 1 {
@@ -110,6 +113,11 @@ pub fn a_byte_apart(dir: &Path, secrets: Option<&str>) -> (usize, usize) {
             under = middle;
         }
     }
+    let (near, beyond) = (cost(under), cost(over));
+    assert!(
+        beyond - near < 200,
+        "{under} bytes cost {near} units and {over} bytes {beyond}: the pair is no edge"
+    );
     (under, over)
 }
 
