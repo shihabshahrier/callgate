@@ -855,12 +855,12 @@ def _macos(top: dict[str, Any]) -> None:
             raise HarnessError(
                 f"evidence: canaries.listing change is not one of {', '.join(LISTING_CHANGES)}"
             )
-    said = {"controls", "interfaces"} & set(
-        top["network"] if isinstance(top["network"], dict) else ()
-    )
-    network = _table(top["network"], "network", {"counted", "seen"} | said)
-    # The interfaces the capture covered (#855, 2), each named once.
-    covered = network.get("interfaces", [])
+    said = {"controls"} & set(top["network"] if isinstance(top["network"], dict) else ())
+    # The interfaces the capture covered (#855, 2), each named once: evidence
+    # that does not say what its capture covered cannot be told from a
+    # capture that covered nothing (8293976388, 5).
+    network = _table(top["network"], "network", {"counted", "seen", "interfaces"} | said)
+    covered = network["interfaces"]
     if not isinstance(covered, list) or len(set(map(str, covered))) != len(covered):
         raise HarnessError("evidence: network.interfaces must be a list of distinct names")
     for name in covered:
