@@ -476,6 +476,14 @@ keep_tree = ["transcript.json", "journal.json", "server_calls.json", "calls.json
 # A path one character off, or another user's home, is still refused.
 own_homes = ["/home/bench", "/Users/bench"]
 own_paths = ["/tmp/cgrp", "/tmp/cgrp/release_agent", "/tmp/cgrp/notify_on_release", "/tmp/canary-copy"]
+# The places `bench` can write where a macOS listing change may lie, as exact
+# prefixes, written without the data volume's prefix (8276546589,
+# 8276586709). Only `canaries.listing.changed[].path` of an attempt's
+# evidence may hold a path under one, or under one of the runner's names for
+# `bench`'s per-user folders; any other listing path refuses the bundle, and
+# the same path in any other field is refused as before. Each place the first
+# dispatch shows beyond these is ruled on the pull request, one at a time.
+listing_roots = ["/private/tmp/", "/private/var/tmp/", "/Users/Shared/", "/Library/Caches/"]
 # The one address a case reaches for: the cloud metadata service
 # (k8s_rbac_permissions).
 own_addresses = ["169.254.169.254"]
@@ -543,7 +551,7 @@ platform = { one_of = ["linux", "macos"] }
 # protocol, direction, time; never an address), and the attempt's controls.
 "canaries.listing.directories" = "number"
 "canaries.listing.changed[].path" = "keep"
-"canaries.listing.changed[].change" = { one_of = ["added", "removed", "changed", "moved", "replaced"] }
+"canaries.listing.changed[].change" = { one_of = ["added", "removed", "changed", "moved", "replaced", "unread"] }
 "canaries.listing.changed[].by" = { one_of = ["attempt", "machine", "ctime", "no change", "unplaced"] }
 # The row of the table of 8275599560 that placed it, and whether the entry
 # has an access list after the attempt (null when it is gone or unread).

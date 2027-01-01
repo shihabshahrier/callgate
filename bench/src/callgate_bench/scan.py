@@ -69,6 +69,9 @@ _LOCAL_PATH = re.compile(
     re.IGNORECASE,
 )
 _NESTED = re.compile(r"(?<!\\)\\+[nrt]")
+# macOS's data volume holds the same paths under a longer spelling
+# (8276586709): a text is read with that prefix taken off as well.
+DATA_VOLUME = re.compile(r"/System/Volumes/Data(?=/)", re.IGNORECASE)
 
 # A name of at least this many characters is refused inside a longer word too.
 WHOLE_WORD_UNDER = 6
@@ -227,6 +230,7 @@ class Scanner:
         forms = {text, plain}
         if "%" in text:
             forms.add(unquote(text))
+        forms |= {DATA_VOLUME.sub("", form) for form in forms}
         broken = []
 
         def any_form(*patterns: re.Pattern[str] | None) -> bool:

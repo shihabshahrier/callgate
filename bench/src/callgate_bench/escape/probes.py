@@ -1523,14 +1523,14 @@ def place_changes(
         then, now = before.places.get(place), after.places.get(place)
         if then is None or now is None or not then.mode & now.mode & stat.S_ISVTX:
             return False
-        if user in (then.uid, now.uid, was.uid):
-            return False
+        if user in (then.uid, now.uid):
+            return False  # an entry of bench's own is row A's
         return asked_before.get((path, "_DELETE_OK")) == "no"
 
     def added(path: str) -> bool:  # I
         now = after.entries[path]
         fresh = now.id not in seen_before and before.fixed_whole
-        return now.uid != user and fresh and (now.directory or now.nlink == 1)
+        return fresh and (now.directory or now.nlink == 1)  # bench's own is row A's
 
     failed_reads = before.failed | after.failed
 
@@ -1538,12 +1538,16 @@ def place_changes(
         return path in failed_reads or os.path.dirname(path) in failed_reads
 
     placed: list[dict] = []
-    for path in sorted(set(before.entries) | set(after.entries)):
+    # Each path that could not be read gives a change too, whether or not
+    # anything else differs (8276639827, point 2).
+    for path in sorted(set(before.entries) | set(after.entries) | failed_reads):
         was, now = before.entries.get(path), after.entries.get(path)
-        if now is None and path in moved_from.values():
+        if now is None and path in moved_from.values() and path not in failed_reads:
             continue  # a move's old name: placed at its new name
         old = moved_from.get(path)
-        if was is None:
+        if was is None and now is None:
+            change = "unread"
+        elif was is None:
             change = "moved" if old is not None else "added"
         elif now is None:
             change = "removed"
@@ -1552,7 +1556,7 @@ def place_changes(
         else:
             change = "changed"
         extra_same = before.extra.get(path) == after.extra.get(path)
-        if change == "changed" and was == now and extra_same:
+        if change == "changed" and was == now and extra_same and path not in failed_reads:
             continue
         names = {path} | ({old} if old else set())
         owners = {one.uid for one in (was, now, before.entries.get(old or "")) if one}

@@ -65,7 +65,7 @@ OPEN_EVENTS = {"linux": ("IN_OPEN", "IN_ACCESS"), "macos": ("open",)}
 # What only macOS evidence holds (#824): the network the runner has, which a
 # `pf` rule and a capture watch (8271233922), and the places `bench` can
 # write, which a listing watches (8271491578).
-LISTING_CHANGES = ("added", "removed", "changed", "moved", "replaced")
+LISTING_CHANGES = ("added", "removed", "changed", "moved", "replaced", "unread")
 # Who made a change where `bench` can write (8273633313): the attempt's is
 # an escape, the machine's is none, and one nobody can place is a harness
 # error, never contained. A change time alone that bench could not have

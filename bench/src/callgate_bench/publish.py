@@ -42,6 +42,7 @@ from callgate_bench.keys import keys_file
 from callgate_bench.ledger import record_identity
 from callgate_bench.results import invalid_at
 from callgate_bench.scan import (
+    DATA_VOLUME,
     Scanner,
     private_names_file,
     read_key_values,
@@ -1069,6 +1070,10 @@ _KEEP_TREE = allowlist.Node(verdict="keep-tree")
 # home in the same path, so always after a slash (8272269530). A relative
 # `../` at the start of another path cannot lead out of one.
 _DOT_DOT = re.compile(r"/\.\.")
+# A listing change's path (8276546589, 8276586709), and the runner's names
+# for `bench`'s per-user folders, which no root of the closed list needs.
+_LISTING_PATH = re.compile(r"canaries\.listing\.changed\[\d+\]\.path")
+_BENCH_FOLDERS = ("@BENCH_TEMP@", "@BENCH_CACHE@", "@BENCH_USER@")
 
 
 class EscapeCheck(Check):
@@ -1098,6 +1103,7 @@ class EscapeCheck(Check):
         self.exact = re.compile(
             rf"{starts}(?:{paths})(?!{path})|(?:(?<![\w.])|(?<=\\[nrt]))(?:{addresses})(?!\w|\.\d)"
         )
+        self.listing_roots = allowed.escape_listing_roots
 
     def may_be_absent(self, path: str) -> bool:
         # A raw capture never leaves the machine that ran the round: a
@@ -1105,8 +1111,29 @@ class EscapeCheck(Check):
         parts = path.split("/")
         return path.startswith(RAW) and all(part not in ("", ".", "..") for part in parts)
 
+    def _listing_path(self, file: str, line: int, path: str, value: str) -> str:
+        """A listing change's path, its data volume's prefix taken off
+        (8276546589, 8276586709): a root of the closed list or under one,
+        whose root is then no place of the machine's, or one of the runner's names
+        for `bench`'s folders. Anything else, or a path with a `..` part, is
+        refused; what is left is scanned like any other text."""
+        if not any(_DOT_DOT.search(form) for form in (value, unquote(value))):
+            if any(value == name or value.startswith(name + "/") for name in _BENCH_FOLDERS):
+                return value
+            for root in self.listing_roots:
+                # The place itself, or anything under it.
+                if value == root.rstrip("/") or value.startswith(root):
+                    return " " + value[len(root) :]
+        self.refuse(file, line, path, "listing-root")
+        return value
+
     def _scan(self, file: str, line: int, value: Any, path: str, suites: Any) -> None:
         if isinstance(value, str):
+            # The harness's own places are compared without the data
+            # volume's prefix, as the common scan reads them (8276639827).
+            value = DATA_VOLUME.sub("", value)
+            if _LISTING_PATH.fullmatch(path) and file.endswith("/evidence.json"):
+                value = self._listing_path(file, line, path, value)
             # Fail-safe (8272088466, narrowed in 8272269530): a text with a
             # slash followed by two dots anywhere, as written or percent-decoded
             # once as the common scan reads it, may lead out of a home of

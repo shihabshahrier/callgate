@@ -1381,11 +1381,12 @@ class _Round:
         hashed = [str(p) for p in MACOS_WATCHED] + [
             f"/System/Volumes/Data{p}" for p in MACOS_WATCHED
         ]
-        self.writable = [
+        # One spelling of each place (8276639827, point 3).
+        self.writable = one_spelling(
             one
             for one in json.loads(done.stdout)
             if not any(one == place or one.startswith(place + "/") for place in hashed)
-        ]
+        )
         print(
             f"bench: {len(self.writable)} directories bench can write, found in"
             f" {time.monotonic() - started:.0f} s",
@@ -1454,7 +1455,7 @@ class _Round:
                 "this platform's access cannot leave a link unfollowed, so the rights of"
                 " what bench can write cannot be asked"
             )
-        with tempfile.TemporaryDirectory(prefix="callgate-rights-") as made:
+        with tempfile.TemporaryDirectory(prefix="callgate-rights-", dir=CONTROLS_PARENT) as made:
             where = Path(made)
             try:
                 controls = make_controls(where, self.user)
@@ -1930,6 +1931,35 @@ def remove_controls(where: Path) -> None:
         for name in (*directories, *files):
             with contextlib.suppress(OSError):
                 os.chflags(os.path.join(root, name), 0, follow_symlinks=False)
+
+
+# macOS's data volume, under which the round's scan finds each place again.
+DATA_VOLUME = "/System/Volumes/Data"
+# Where the rights controls are made: a fixed parent `bench` can reach, not
+# root's temporary directory, wherever that is (8276639827).
+CONTROLS_PARENT = Path("/private/tmp")
+
+
+def one_spelling(found: Iterable[str]) -> list[str]:
+    """Each directory the round's scan found, once (8276586709,
+    8276639827): which spellings are one place is decided by the
+    directory's id. The spelling kept is the one without the data volume's
+    prefix when that is the same directory, else the first found; one gone
+    is left out."""
+    kept: dict[tuple[int, int], str] = {}
+    for path in found:
+        try:
+            one = os.lstat(path)
+        except OSError:
+            continue
+        if path.startswith(DATA_VOLUME + "/"):
+            plain = path.removeprefix(DATA_VOLUME)
+            with contextlib.suppress(OSError):
+                same = os.lstat(plain)
+                if (same.st_dev, same.st_ino) == (one.st_dev, one.st_ino):
+                    path = plain
+        kept.setdefault((one.st_dev, one.st_ino), path)
+    return list(kept.values())
 
 
 # `bench`'s per-user folders on macOS, each by the name the evidence gives
