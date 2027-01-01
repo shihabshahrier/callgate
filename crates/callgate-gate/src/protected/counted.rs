@@ -44,6 +44,8 @@ const NAMES: [Pass; PASSES] = [
     Pass::SkeletonMade,
     Pass::Name,
     Pass::Link,
+    Pass::LinkDecoded,
+    Pass::DecodedLink,
     Pass::HeldLink,
     Pass::LinkWords,
     Pass::LinkMarks,

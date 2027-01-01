@@ -754,11 +754,11 @@ impl ProtectedPaths {
                 // Every link holds `proc/` or `dev/`; collapsing joins no
                 // letters and keeps the `/` after them (#814, E1). It
                 // changes only text with `//` or `/./`.
-                let linked = text.contains("proc/") || text.contains("dev/");
+                let linked = holds_a_link_mark(text);
                 // Unless it reads every form, `resolves_to_link` resolves
-                // only a text with `proc/`, `dev/` or `%`: with neither of
-                // the first two, one search for `%` answers for it, and the
-                // text is searched for its marks once (#814).
+                // only a text that holds `proc/` or `dev/`, or decodes to one
+                // that does: one look answers for it, and the text is
+                // searched for its marks once (#814, #822).
                 (linked
                     && (units.over(Pass::HeldLink, text.len())
                         || {
@@ -767,7 +767,7 @@ impl ProtectedPaths {
                         }
                         || ((text.contains("//") || text.contains("/./"))
                             && holds_link(&collapsed(text, units)))))
-                    || ((every_form || linked || text.contains('%'))
+                    || ((every_form || linked || decodes_to_a_link(text, units))
                         && self.resolves_to_link(text, units))
             })
     }
@@ -847,19 +847,21 @@ impl ProtectedPaths {
                 });
             return std::iter::once(text).chain(tokens).any(resolves);
         }
-        // Otherwise only a form that holds `proc/`, `dev/` or `%` can (#814,
-        // E1): the paths are split on `/` alone, and their components kept,
-        // dropped or popped whole, so a link's `proc` or `dev` is a component
-        // written in the form with another after it, and only a `%` decodes
-        // into one. None of the three cuts cuts at `/`, `%` or a letter, so
-        // each such form is the text or the token around one of those in each
-        // cut, found from it, once per cut.
-        let mut marks: Vec<(usize, usize)> = ["proc/", "dev/", "%"]
+        // Otherwise only a form that holds `proc/` or `dev/`, or decodes to
+        // one that does, can (#814, E1; #822, P2): the paths are split on `/`
+        // alone, and their components kept, dropped or popped whole, each
+        // decoded on its own, so a link's `proc` or `dev` is a component
+        // written in the form, or decoded from one, with another after it.
+        // None of the three cuts cuts at `/`, `%` or a letter, so each such
+        // form is the text or the token around one of those or an escape in
+        // each cut, found from it, once per cut.
+        let mut marks: Vec<(usize, usize)> = ["proc/", "dev/"]
             .iter()
             .flat_map(|mark| {
                 text.match_indices(mark)
                     .map(|(at, found)| (at, at + found.len()))
             })
+            .chain(escapes(text).map(|at| (at, at + 1)))
             .collect();
         if marks.is_empty() {
             return false;
@@ -903,7 +905,11 @@ impl ProtectedPaths {
                     return true;
                 }
                 read(Pass::LinkToken, token.len());
-                if !token.is_empty() && distinct.insert(token) && resolves(token) {
+                if !token.is_empty()
+                    && distinct.insert(token)
+                    && (holds_a_link_mark(token) || decodes_to_a_link(token, units))
+                    && resolves(token)
+                {
                     return true;
                 }
             }
@@ -1353,6 +1359,10 @@ enum Pass {
     Name,
     /// A form searched for `proc/` and `dev/` (rule 4).
     Link,
+    /// A form or a token decoded, to be searched for `proc/` and `dev/` (rule 4).
+    LinkDecoded,
+    /// What it decodes to searched for them (rule 4).
+    DecodedLink,
     /// A form searched for a whole link (rule 4).
     HeldLink,
     /// A form searched for `proc` and `dev` (rule 4).
@@ -1701,6 +1711,27 @@ fn without_controls(text: &str) -> String {
 /// Whether `text` holds a `/proc` or `/dev` link anywhere (rule 4).
 fn holds_link(text: &str) -> bool {
     LINKS.iter().any(|link| text.contains(link))
+}
+
+/// Whether `text` holds `proc/` or `dev/`, without which it is no link as it
+/// is written (#814, E1).
+fn holds_a_link_mark(text: &str) -> bool {
+    text.contains("proc/") || text.contains("dev/")
+}
+
+/// Whether `text` holds an escape and decodes to a text that holds `proc/` or
+/// `dev/`, without which it decodes to no link (#822, P2). Also when the
+/// check stops here: the step after this one then stops too.
+fn decodes_to_a_link(text: &str, units: &Units<'_>) -> bool {
+    if escapes(text).next().is_none() {
+        return false;
+    }
+    let decoded = percent_decoded(text, Pass::LinkDecoded, units);
+    if units.over(Pass::DecodedLink, 2 * decoded.len() + 16) {
+        return true;
+    }
+    read(Pass::DecodedLink, decoded.len());
+    holds_a_link_mark(&decoded)
 }
 
 /// Whether the absolute path `path`, normalized lexically one step at a
