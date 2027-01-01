@@ -245,9 +245,13 @@ pub struct ProtectedPaths {
     /// The last component of each protected directory, when neither `cwd`
     /// nor `home` lies in one (nor is one `/`): then text resolves into a
     /// protected directory only if it holds that directory's last
-    /// component, or a `%` that decodes into it (rule 5). `None` when one
-    /// does, so every text is read.
+    /// component, or decodes into it (rule 5). `None` when one does, so every
+    /// text is read.
     dir_names: Option<BTreeSet<String>>,
+    /// Whether `cwd` or `home` holds a `%` (#822): then a base itself may
+    /// decode into a protected directory, and any `%` in a text counts, not
+    /// only one that decodes.
+    bases_escape: bool,
     /// What rule 5's walk reads of `cwd`, `home` and `dirs`, split once.
     walk: Walk,
 }
@@ -409,6 +413,10 @@ impl ProtectedPaths {
                 .map(str::to_owned)
                 .collect()
         });
+        let bases_escape = [Some(cwd.as_str()), home.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|base| base.contains('%'));
         let walk = Walk::new(&cwd, home.as_deref(), &dirs);
         let mut paths = ProtectedPaths {
             given,
@@ -420,6 +428,7 @@ impl ProtectedPaths {
             cwd,
             home,
             dir_names,
+            bases_escape,
             walk,
         };
         paths.read_work_dirs();
@@ -440,25 +449,47 @@ impl ProtectedPaths {
     }
 
     /// Whether `text` cannot resolve into a protected directory, by
-    /// [`Self::dir_names`]: it holds no protected directory's last
-    /// component and no `%`. Not, when the check stops here: the step after
-    /// this one then stops too.
+    /// [`Self::dir_names`]: neither it nor what it decodes to holds a
+    /// protected directory's last component. One decoding shows them all
+    /// (#822, P1): rule 5 decodes in one place, [`url_lexical`], after the
+    /// rounds of rule 1, and each segment on its own, since no escape spans a
+    /// `/` and a `/` ends an unfinished character. Not, when the check stops
+    /// here: the step after this one then stops too.
     fn names_no_dir(&self, text: &str, units: &Units<'_>) -> bool {
         let Some(names) = &self.dir_names else {
             return false;
         };
-        let holds_one = names.iter().any(|name| {
-            if units.over(Pass::DirName, text.len() + 16) {
-                return true;
-            }
-            read(Pass::DirName, text.len());
-            text.contains(name.as_str())
-        });
-        if holds_one || units.over(Pass::Escape, text.len()) {
+        let holds_one = |text: &str, pass: Pass| {
+            names.iter().any(|name| {
+                if units.over(pass, text.len() + 16) {
+                    return true;
+                }
+                read(pass, text.len());
+                text.contains(name.as_str())
+            })
+        };
+        if holds_one(text, Pass::DirName) || units.over(Pass::Escape, 2 * text.len()) {
             return false;
         }
         read(Pass::Escape, text.len());
-        !text.contains('%')
+        if !self.may_decode(text) {
+            return true;
+        }
+        if self.bases_escape {
+            return false;
+        }
+        let decoded = percent_decoded(text, Pass::DirDecoded, units);
+        !holds_one(&decoded, Pass::DecodedDirName)
+    }
+
+    /// Whether `text` holds a `%` that may make a path of it: one that
+    /// decodes, or any where a base holds one ([`Self::bases_escape`]).
+    fn may_decode(&self, text: &str) -> bool {
+        if self.bases_escape {
+            text.contains('%')
+        } else {
+            escapes(text).next().is_some()
+        }
     }
 
     /// The same, with `dirs` also working directories callgate knows (such
@@ -1352,6 +1383,10 @@ enum Pass {
     DirName,
     /// A text searched for a `%` (rule 5).
     Escape,
+    /// A text decoded, to be searched for those names (rule 5).
+    DirDecoded,
+    /// What it decodes to searched for one of them (rule 5).
+    DecodedDirName,
     /// A form searched for one protected directory's path (rule 5).
     DirPath,
     /// A form walked (rule 5).
@@ -1524,8 +1559,13 @@ fn readings_within(text: &str, units: &Units<'_>) -> Vec<String> {
         let (reading, percent, json) = &out[at];
         let (percent, json) = (*percent, *json);
         let decoded = [
-            (percent < DECODE_ROUNDS && reading.contains('%'))
-                .then(|| (percent_decoded(reading, units), percent + 1, json)),
+            (percent < DECODE_ROUNDS && reading.contains('%')).then(|| {
+                (
+                    percent_decoded(reading, Pass::Percent, units),
+                    percent + 1,
+                    json,
+                )
+            }),
             (json < DECODE_ROUNDS && reading.contains('\\'))
                 .then(|| (json_unescaped(reading, units), percent, json + 1)),
         ];
@@ -2405,18 +2445,27 @@ fn url_lexical(path: &str, units: &Units<'_>) -> String {
             _ => parts.push(segment),
         }
     }
-    percent_decoded(&format!("/{}", parts.join("/")), units)
+    percent_decoded(&format!("/{}", parts.join("/")), Pass::Percent, units)
+}
+
+/// Where `text` holds an escape: a `%` with two hex digits after it. A text
+/// with none is what [`percent_decoded`] makes of it.
+fn escapes(text: &str) -> impl Iterator<Item = usize> {
+    let hex = |at: usize| text.as_bytes().get(at).is_some_and(u8::is_ascii_hexdigit);
+    text.match_indices('%')
+        .map(|(at, _)| at)
+        .filter(move |at| hex(at + 1) && hex(at + 2))
 }
 
 /// `text` with each `%XX` hex escape decoded once; an escape that is not
 /// two hex digits is kept as it is. Bytes that are not UTF-8 become U+FFFD,
 /// as servers that decode lossily read them: a decoding failure never
 /// means no decoded reading.
-fn percent_decoded(text: &str, units: &Units<'_>) -> String {
-    if units.over(Pass::Percent, 2 * text.len() + 32) {
+fn percent_decoded(text: &str, pass: Pass, units: &Units<'_>) -> String {
+    if units.over(pass, 2 * text.len() + 32) {
         return String::new();
     }
-    read(Pass::Percent, text.len());
+    read(pass, text.len());
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;

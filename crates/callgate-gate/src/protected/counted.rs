@@ -59,6 +59,8 @@ const NAMES: [Pass; PASSES] = [
     Pass::UrlParts,
     Pass::DirName,
     Pass::Escape,
+    Pass::DirDecoded,
+    Pass::DecodedDirName,
     Pass::DirPath,
     Pass::Walk,
     Pass::WalkParts,
