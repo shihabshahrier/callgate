@@ -702,6 +702,83 @@ async fn exe_004_the_output_store_is_capped_across_sessions() {
     stop_http(serve).await;
 }
 
+/// One 2026-07-28 `execute_code` of `code` at `url`, over raw HTTP so that it
+/// can carry `session` as its `Mcp-Session-Id`, which no client library
+/// sends. What the script printed, or its failure.
+async fn stateless(url: &str, session: Option<&str>, code: &str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let authority = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .expect("http://host:port/");
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "execute_code", "arguments": {"code": code}, "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "raw", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {}}}})
+    .to_string();
+    let session = session.map_or(String::new(), |id| format!("Mcp-Session-Id: {id}\r\n"));
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
+         Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\n\
+         Mcp-Method: tools/call\r\nMcp-Name: execute_code\r\n{session}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut answer = String::new();
+    tokio::time::timeout(LIMIT, async {
+        let mut stream = tokio::net::TcpStream::connect(authority)
+            .await
+            .expect("connect");
+        stream.write_all(request.as_bytes()).await.expect("send");
+        stream.read_to_string(&mut answer).await.expect("read");
+    })
+    .await
+    .expect("an answer in time");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    // The message's line, whether it came as JSON or as an event.
+    let message: Value = answer
+        .lines()
+        .map(|line| line.strip_prefix("data: ").unwrap_or(line))
+        .filter(|line| line.starts_with('{'))
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("no message: {answer}"));
+    let result = &message["result"];
+    result["structuredContent"]["output"]
+        .as_str()
+        .map_or_else(|| result["content"].to_string(), str::to_owned)
+}
+
+/// #815 (8275719919), rows 3 and 4: a 2026-07-28 request has no session
+/// whatever `Mcp-Session-Id` it carries, so it reads the outputs such
+/// requests keep, and none of the session whose id it carries. A session
+/// still reads its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_004_815_a_kept_output_is_read_alike_with_a_session_id_and_without() {
+    let setup = Setup::new();
+    let (serve, url) = setup.serve_http().await;
+    let session = http_session(&url, Revision::V2025_11_25).await;
+    let of_session = truncated(&session.ok("print('s' * 70000)\n").await).0;
+    let client = http_session(&url, Revision::V2026_07_28).await;
+    let kept = truncated(&client.ok("print('k' * 70000)\n").await).0;
+    let read = |handle: &str| {
+        format!("print(callgate.read_output({handle:?}, offset=0, limit=10))\n")
+    };
+
+    let plain = stateless(&url, None, &read(&kept)).await;
+    assert!(plain.contains("kkkkkkkkkk"), "{plain}");
+    let with_id = stateless(&url, Some("3f1c"), &read(&kept)).await;
+    assert_eq!(with_id, plain);
+    let others = stateless(&url, Some("3f1c"), &read(&of_session)).await;
+    assert!(!others.contains("ssssssssss"), "{others}");
+    readable(&session, &of_session).await;
+
+    session.stop().await;
+    client.stop().await;
+    stop_http(serve).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_004_the_output_store_holds_256_mib_by_default() {
     // With no `output_store_mb`, the cap is 256 MiB. Eighteen 15 MiB

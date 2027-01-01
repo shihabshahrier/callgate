@@ -8929,6 +8929,132 @@ mod tests {
         assert_eq!(different.len(), of.len(), "a bound is shared: {of:?}");
     }
 
+    /// Each request and notification a front end takes, as the run it would
+    /// start, and whom that run's checks for protected paths are bounded by.
+    struct Askers {
+        calls: Calls,
+        came: Mutex<Vec<String>>,
+    }
+
+    impl std::fmt::Debug for Askers {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Askers")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_mcp::Surface for Askers {
+        async fn list_tools(&self) -> Result<Vec<Tool>, rmcp::ErrorData> {
+            Ok(Vec::new())
+        }
+
+        async fn call_tool(
+            &self,
+            _request: rmcp::model::CallToolRequestParams,
+            _from: &CallContext,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            Err(rmcp::ErrorData::invalid_request("no tools", None))
+        }
+
+        async fn activity(&self, from: &CallContext) {
+            let run_id = self.calls.start("direct", from, None).await;
+            let asker = self.calls.asker_of(&run_id);
+            lock(&self.came).push(asker);
+        }
+    }
+
+    /// #815 (8275719919), rows 1, 2 and 4, over HTTP: two checks take one
+    /// slot past the second count when they have one asker, and two when
+    /// they have two (`protected::slots`). 2026-07-28 requests have the
+    /// conversation they name, whatever `Mcp-Session-Id` they carry, and
+    /// one asker when they name none; a 2025-11-25 session's requests have
+    /// their session.
+    #[tokio::test]
+    async fn gat_002_815_requests_over_http_are_bounded_by_session_or_named_conversation() {
+        let askers = Arc::new(Askers {
+            calls: calls_over(Arc::new(MemoryStore::new())),
+            came: Mutex::default(),
+        });
+        let front = callgate_mcp::FrontEnd::with_surface(askers.clone())
+            .serve_http("127.0.0.1:0".parse().expect("an address"))
+            .await
+            .expect("serve");
+        let client = reqwest::Client::new();
+        let post = async |revision: &str, headers: &[(&str, &str)], body: Value| {
+            let mut request = client
+                .post(front.url())
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("mcp-protocol-version", revision)
+                .header("mcp-method", body["method"].as_str().expect("a method"))
+                .body(body.to_string());
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let answer = request.send().await.expect("post");
+            let session = answer.headers().get("mcp-session-id").cloned();
+            let (status, answer) = (answer.status(), answer.text().await);
+            assert!(status.is_success(), "{status}: {answer:?}");
+            session.map(|id| id.to_str().expect("text").to_owned())
+        };
+        let stateless = async |id: &str, conversation: Option<&str>| {
+            let mut meta = json!({
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "raw", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {}});
+            if let Some(named) = conversation {
+                meta[callgate_mcp::CONVERSATION_META_KEY] = json!(named);
+            }
+            let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                              "params": {"_meta": meta}});
+            post("2026-07-28", &[("mcp-session-id", id)], body).await;
+            let mut came = std::mem::take(&mut *lock(&askers.came));
+            assert_eq!(came.len(), 1, "{came:?}");
+            came.remove(0)
+        };
+        let none = stateless("a", None).await;
+        assert_eq!(stateless("b", None).await, none, "neither names one");
+        let chat = stateless("a", Some("chat-1")).await;
+        assert_eq!(
+            stateless("b", Some("chat-1")).await,
+            chat,
+            "one conversation"
+        );
+        let other = stateless("a", Some("chat-2")).await;
+        assert_eq!(
+            BTreeSet::from([&none, &chat, &other]).len(),
+            3,
+            "{none:?}, {chat:?}, {other:?}"
+        );
+
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let start = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": {"name": "raw", "version": "1"}}});
+            let id = post("2025-11-25", &[], start).await.expect("a session id");
+            let started = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+            post("2025-11-25", &[("mcp-session-id", &id)], started).await;
+            let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+            for named in ["chat-1", "chat-2"] {
+                let headers = [
+                    ("mcp-session-id", id.as_str()),
+                    (callgate_mcp::CONVERSATION_HEADER, named),
+                ];
+                post("2025-11-25", &headers, list.clone()).await;
+            }
+            let came: BTreeSet<String> = std::mem::take(&mut *lock(&askers.came))
+                .into_iter()
+                .collect();
+            assert_eq!(came.len(), 1, "one session: {came:?}");
+            sessions.extend(came);
+        }
+        sessions.extend([none, chat, other]);
+        let different: BTreeSet<&String> = sessions.iter().collect();
+        assert_eq!(different.len(), 5, "{sessions:?}");
+        front.shutdown().await.expect("shut down");
+    }
+
     /// #823: the read at a direct call's start is its decision's only when
     /// the call's arguments were read for protected paths before it. Where
     /// they were not, or the paths protected changed since, they are read
