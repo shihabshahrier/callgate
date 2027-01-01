@@ -540,6 +540,10 @@ pub fn kill_all_now() {
     } else {
         1
     };
+    // #850 (test-hooks builds only): the record of the exits with no stop
+    // has what the registry holds as it is read.
+    #[cfg(feature = "test-hooks")]
+    callgate_proto::test_exit::record_read("servers", &ENTERED);
     for sent in 1..=kills {
         let mut left = false;
         // Read again each time: a group that left the registry meanwhile may

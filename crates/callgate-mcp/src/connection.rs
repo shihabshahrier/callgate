@@ -618,6 +618,10 @@ async fn connect(
             // the group's last signal (#152).
             let leader = transport.leader();
             let started = leader.clone();
+            // #850 (test-hooks builds only): a test can hold the spawn here,
+            // its server running and its group not yet registered.
+            #[cfg(feature = "test-hooks")]
+            callgate_proto::test_exit::hold_before_entry(&format!("server:{name}"), leader.pid());
             group = ProcessGroup::of(leader.pid(), owner).map(|group| group.holding(leader));
             if let Some(pipe) = pipe {
                 drains.spawn(crate::stderr::drain(name.to_owned(), pipe, stderr.cloned()));

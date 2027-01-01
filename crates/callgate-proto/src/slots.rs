@@ -98,6 +98,41 @@ impl Slots {
     pub fn first_full(&self) -> bool {
         !self.full.swap(true, Ordering::Relaxed)
     }
+
+    /// Closes the registry, for an exit with no stop, before the exit reads
+    /// it (#850, rule 1 of the architect's ruling 8286965335): from now on
+    /// [`begin_spawn`](Self::begin_spawn) refuses. Never undone.
+    pub fn close(&self) {
+        todo!("#850: the flag")
+    }
+
+    /// Whether [`close`](Self::close) has been called: a spawn that finds it
+    /// so after it entered its child ends that child (#850, rule 5).
+    pub fn is_closed(&self) -> bool {
+        todo!("#850: the flag")
+    }
+
+    /// Counts a spawn in flight, then reads the flag (#850, rule 2): false,
+    /// with the count taken back, when the registry is closed, and the
+    /// spawn then starts nothing. True means the spawn may go on, and calls
+    /// [`end_spawn`](Self::end_spawn) once its child is entered or its spawn
+    /// failed.
+    pub fn begin_spawn(&self) -> bool {
+        todo!("#850: the count")
+    }
+
+    /// The spawn [`begin_spawn`](Self::begin_spawn) counted has entered its
+    /// child, or failed (#850, rule 3).
+    pub fn end_spawn(&self) {
+        todo!("#850: the count")
+    }
+
+    /// Waits until no spawn is in flight, at most `bound`, looking again
+    /// every millisecond or faster, with no lock, allocation or await
+    /// (#850, rule 4). Whether none was left.
+    pub fn wait_for_spawns(&self, bound: std::time::Duration) -> bool {
+        todo!("#850: the wait, at most {bound:?}")
+    }
 }
 
 impl Default for Slots {
@@ -261,5 +296,86 @@ mod tests {
         let at = full.leave_slot(9).expect("9 was entered");
         assert!(full.enter(5_000));
         assert!(!full.enter_at(at, 9), "a full registry took one more");
+    }
+
+    // ---- the count of spawns in flight (#850, the ruling 8286965335) ----------------------
+
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn dx_001_850_a_spawn_begun_before_the_close_is_waited_for() {
+        // Rules 2 to 4: a spawn counted before the flag is set keeps the
+        // exit's wait going until it has entered its child, so the exit's
+        // read finds it. The spawn enters 100 ms after the close; the wait
+        // returns true only after that, with the number in the registry.
+        let slots = Arc::new(Slots::new());
+        assert!(slots.begin_spawn(), "an open registry refused a spawn");
+        let spawner = {
+            let slots = Arc::clone(&slots);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(slots.enter(850), "the registry refused the child");
+                slots.end_spawn();
+            })
+        };
+        slots.close();
+        assert!(slots.is_closed());
+        let began = Instant::now();
+        assert!(
+            slots.wait_for_spawns(Duration::from_secs(30)),
+            "the wait gave up on a spawn that entered its child"
+        );
+        assert!(
+            entered(&slots).contains(&850),
+            "the wait returned before the spawn entered its child, after {:?}",
+            began.elapsed()
+        );
+        spawner.join().expect("the spawner");
+    }
+
+    #[test]
+    fn dx_001_850_a_spawn_begun_after_the_close_starts_nothing() {
+        // Rule 2: once the flag is set a spawn is refused and its count
+        // taken back, so the wait has nothing to wait for.
+        let slots = Slots::new();
+        slots.close();
+        assert!(!slots.begin_spawn(), "a closed registry let a spawn begin");
+        assert!(!slots.begin_spawn(), "a second one too");
+        let began = Instant::now();
+        assert!(
+            slots.wait_for_spawns(Duration::from_secs(30)),
+            "a refused spawn was left counted"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "the wait with nothing in flight took {:?} (a hang bound)",
+            began.elapsed()
+        );
+        assert!(slots.is_closed(), "the flag was undone");
+    }
+
+    #[test]
+    fn dx_001_850_the_wait_ends_at_its_bound_with_a_spawn_that_never_ends() {
+        // Rule 4: a spawn that never enters its child nor fails holds the
+        // wait to its bound, and no longer; the wait says it gave up.
+        let slots = Slots::new();
+        assert!(slots.begin_spawn());
+        slots.close();
+        let bound = Duration::from_millis(250);
+        let began = Instant::now();
+        assert!(
+            !slots.wait_for_spawns(bound),
+            "the wait said no spawn was left"
+        );
+        let waited = began.elapsed();
+        assert!(
+            waited >= bound,
+            "the wait ended after {waited:?}, before its bound"
+        );
+        assert!(
+            waited < Duration::from_secs(5),
+            "the wait ended after {waited:?} (a hang bound)"
+        );
     }
 }

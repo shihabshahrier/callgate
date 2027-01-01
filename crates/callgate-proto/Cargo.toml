@@ -42,3 +42,9 @@ ruff_text_size.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# The record and the holds of the exits with no stop (#850): what each spawn
+# and each exit's read of a registry was, in order, and a spawn held before
+# its child is entered. Only test builds turn it on.
+test-hooks = []

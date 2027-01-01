@@ -45,8 +45,9 @@ landlock.workspace = true
 
 [features]
 # `CALLGATE_TEST_PROTOCOL_LOG`: every protocol message, logged for tests
-# (CRD-002). Only test builds turn it on.
-test-hooks = []
+# (CRD-002), and the record of the exits with no stop (#850). Only test
+# builds turn it on.
+test-hooks = ["callgate-proto/test-hooks"]
 
 [dev-dependencies]
 rstest.workspace = true

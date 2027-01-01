@@ -1081,3 +1081,452 @@ async fn dx_001_a_worker_mid_run_ends_when_serve_exits_on_a_closed_stderr() {
         "still running 2 s after serve ended: {left:?} (the busy worker: {worker})"
     );
 }
+
+// ---- a start after an exit's kill (#850, the ruling 8286965335) ------------------------
+
+/// The record the exits with no stop keep in test-hooks builds
+/// (`callgate_proto::test_exit`), in `dir`: one line per spawn, per exit
+/// and per read of a registry, in the order they happened.
+const EXIT_RECORD: &str = "exit.record";
+
+/// The record's lines.
+fn exit_record(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join(EXIT_RECORD))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The record's lines from the first that starts with `read <registry>`
+/// on, and the numbers that line read. Panics when there is none.
+fn from_the_read<'a>(record: &'a [String], registry: &str) -> (&'a [String], Vec<u32>) {
+    let mark = format!("read {registry}");
+    let at = record
+        .iter()
+        .position(|line| line.starts_with(&mark))
+        .unwrap_or_else(|| panic!("the exit never read its {registry}: {record:#?}"));
+    let read = record[at]
+        .split_whitespace()
+        .skip(2)
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    (&record[at..], read)
+}
+
+/// No line of `after` (the record from an exit's read of `registry` on) is
+/// a spawn of `kind`: no start began after the exit closed that registry,
+/// by the record and not by time (rules 1 and 2 of 8286965335).
+fn no_spawn_after_the_read(record: &[String], registry: &str, kind: &str) {
+    let (after, _) = from_the_read(record, registry);
+    let spawn = format!("spawn {kind} ");
+    let late: Vec<&String> = after
+        .iter()
+        .filter(|line| line.starts_with(&spawn))
+        .collect();
+    assert!(
+        late.is_empty(),
+        "a {kind} was spawned after the exit read its {registry}: {late:?}\n{record:#?}"
+    );
+}
+
+/// The number the record's `hold <who> <pid>` line gives.
+fn held(record: &[String], who: &str) -> u32 {
+    let mark = format!("hold {who} ");
+    record
+        .iter()
+        .find_map(|line| line.strip_prefix(&mark))
+        .and_then(|pid| pid.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no spawn of {who} was held: {record:#?}"))
+}
+
+/// A stand-in stdio server that never answers, so its start lasts until
+/// something ends it, with its `[server.svc]` table and the rule that lets
+/// `svc.ping` through. Each of its starts adds its pid to `svc.pids` and
+/// writes `svc.started`; it leads a group of its own, as every server does.
+fn never_answering(dir: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let script = dir.join("never-answering.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ >> '{dir}/svc.pids'\n: > '{dir}/svc.started'\nexec sleep 3600\n",
+            dir = dir.display()
+        ),
+    )
+    .expect("write the stand-in");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    format!(
+        "[server.svc]\ncommand = {:?}\n\n{PING_ALLOWED}",
+        script.display().to_string()
+    )
+}
+
+/// Every start of the stand-in, by its pid, in order.
+fn starts(dir: &Path) -> Vec<u32> {
+    std::fs::read_to_string(dir.join("svc.pids"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|pid| pid.trim().parse().ok())
+        .collect()
+}
+
+/// The running processes (not zombies) whose group is one of `groups`.
+fn in_groups(groups: &[u32]) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .expect("/proc")
+        .filter_map(|entry| {
+            let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let after: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+            // After the name: state, parent, group.
+            let group: u32 = after.get(2)?.parse().ok()?;
+            (*after.first()? != "Z" && groups.contains(&group)).then_some(pid)
+        })
+        .collect()
+}
+
+/// [`keyed_with`], in passthrough mode: the client's `tools/call` of
+/// `svc__ping` waits on the server's start, as a request does.
+fn keyed_passthrough(dir: &Path, servers: &str) {
+    keyed_with(dir, servers);
+    let path = dir.join("callgate.toml");
+    let text = std::fs::read_to_string(&path)
+        .expect("the config")
+        .replacen("mode = \"code\"", "mode = \"passthrough\"", 1);
+    callgate_testkit::home::write_config(&path, &text);
+}
+
+/// The three exits with no stop (#385, #610).
+#[derive(Debug, Clone, Copy)]
+enum Exit {
+    /// A panic on `main`: exit 101.
+    PanicOnMain,
+    /// The sweep's loop panics, `serve` begins its stop, and the early-end
+    /// deadline exits 1 while the stop waits on the server's start.
+    EarlyEnd,
+    /// As the early end, with the client's stderr closed from the start:
+    /// `serve`'s line on it fails, and it exits 141 (`output::failed`).
+    ClosedOutput,
+}
+
+/// What `serve` did in [`exit_with_a_start_under_way`]: its status, its
+/// stderr (empty when it was closed), and the processes of the stand-in's
+/// groups still running 2 s after it ended.
+struct ExitEnded {
+    status: std::process::ExitStatus,
+    stderr: String,
+    left: Vec<u32>,
+}
+
+/// `serve` in `dir`, set up by the caller, run to `exit` while the
+/// stand-in's start is under way and three `tools/call` of `svc__ping` wait
+/// on it. The exit comes once the stand-in runs (`svc.started`). What is
+/// left is killed before this returns, so a failure leaves nothing.
+async fn exit_with_a_start_under_way(mut command: Command, dir: &Path, exit: Exit) -> ExitEnded {
+    use tokio::io::AsyncWriteExt as _;
+
+    command.env("CALLGATE_TEST_PANIC_AFTER", dir.join("svc.started"));
+    match exit {
+        Exit::PanicOnMain => command.env("CALLGATE_TEST_PANIC", "serving"),
+        Exit::EarlyEnd | Exit::ClosedOutput => {
+            command.env("CALLGATE_TEST_STORE", "panic:sweep-loop")
+        }
+    };
+    let stderr = match exit {
+        Exit::ClosedOutput => {
+            let (reader, writer) = std::io::pipe().expect("a pipe");
+            drop(reader);
+            Stdio::from(writer)
+        }
+        Exit::PanicOnMain | Exit::EarlyEnd => Stdio::piped(),
+    };
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let [initialize, initialized, _] = calling("svc__ping", json!({}));
+    let mut messages = vec![initialize, initialized];
+    messages.extend((2..5).map(|id| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": "svc__ping", "arguments": {}}})
+    }));
+    for message in messages {
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write a message");
+    }
+    let reading = child.stderr.take().map(|mut stderr| {
+        tokio::spawn(async move {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text).await;
+            text
+        })
+    });
+    // The client's side stays open: `serve` ends of its exit alone.
+    let Ok(status) = tokio::time::timeout(Duration::from_secs(90), child.wait()).await else {
+        let _ = child.start_kill();
+        for pid in starts(dir) {
+            let _ = std::process::Command::new("kill")
+                .args(["-s", "KILL", "--", &format!("-{pid}")])
+                .stderr(Stdio::null())
+                .status();
+        }
+        // On the closed-output exit with no `exit` line, this is #853's
+        // hang, not #850's.
+        panic!(
+            "serve did not end within 90 s (a hang bound; #853's on the closed-output exit when the record has no `exit` line): {:#?}",
+            exit_record(dir)
+        );
+    };
+    let status = status.expect("wait");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let left = in_groups(&starts(dir));
+    for pid in starts(dir) {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &format!("-{pid}")])
+            .stderr(Stdio::null())
+            .status();
+    }
+    drop(stdin);
+    let stderr = match reading {
+        Some(reading) => tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    ExitEnded {
+        status,
+        stderr,
+        left,
+    }
+}
+
+#[rstest::rstest]
+#[case::panic_on_main(Exit::PanicOnMain, 101)]
+#[case::early_end(Exit::EarlyEnd, 1)]
+// The closed-output case can fail on `main` for a second cause, #853's:
+// `output::stderr` holds the stderr lock while `failed` waits for the
+// servers' stop, and a server started by a request logs its reap at `info`,
+// which waits for that lock. That failure is "serve did not end within
+// 90 s (a hang bound)" with no `exit` line in the record. A server left
+// running, or a spawn after the read, is #850's.
+#[case::closed_output(Exit::ClosedOutput, 141)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_850_no_server_starts_after_an_exits_kill(#[case] exit: Exit, #[case] code: i32) {
+    // F2 of 8286931587, the order that left servers running (#850): the
+    // stand-in's start is under way, and requests wait on it. The exit's
+    // kill ends the stand-in, its start fails, and a request that waited
+    // starts it again while the exit goes on. The exit is held 300 ms after
+    // its kill (test-hooks builds), so such a start shows. By the rule of
+    // 8286965335 the exit closes the registry before it reads it: no server
+    // is spawned after that read, by `serve`'s own record, and nothing of
+    // any start of the stand-in runs 2 s after `serve` ended.
+    let dir = tempfile::tempdir().expect("dir");
+    keyed_passthrough(dir.path(), &never_answering(dir.path()));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_EXIT_RECORD", dir.path().join(EXIT_RECORD))
+        .env("CALLGATE_TEST_EXIT_HOLD_MS", "300");
+    let ended = exit_with_a_start_under_way(command, dir.path(), exit).await;
+    let record = exit_record(dir.path());
+    assert_eq!(
+        ended.status.code(),
+        Some(code),
+        "{}\n{record:#?}",
+        ended.stderr
+    );
+    assert!(
+        record
+            .iter()
+            .take_while(|line| *line != "exit")
+            .any(|line| line == "spawn server svc"),
+        "the stand-in was not started before the exit: {record:#?}\n{}",
+        ended.stderr
+    );
+    no_spawn_after_the_read(&record, "servers", "server");
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the stand-in's starts: {:?})\n{record:#?}\n{}",
+        ended.left,
+        starts(dir.path()),
+        ended.stderr
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_850_a_server_spawned_and_not_yet_registered_is_killed_by_a_panic() {
+    // F1 of 8286931587 (#850): the stand-in's spawn is held after its
+    // process runs and before its group is registered (test-hooks builds),
+    // until the panic's kill has begun, and 20 ms more. By rule 3 of
+    // 8286965335 that time is inside the count of spawns in flight, which
+    // the exit waits for before it reads: the stand-in is in what the exit
+    // read, and it is not running 2 s after `serve` ended.
+    let dir = tempfile::tempdir().expect("dir");
+    keyed_passthrough(dir.path(), &never_answering(dir.path()));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_EXIT_RECORD", dir.path().join(EXIT_RECORD))
+        .env("CALLGATE_TEST_HOLD_ENTRY", "server:svc");
+    let ended = exit_with_a_start_under_way(command, dir.path(), Exit::PanicOnMain).await;
+    let record = exit_record(dir.path());
+    assert_eq!(
+        ended.status.code(),
+        Some(101),
+        "{}\n{record:#?}",
+        ended.stderr
+    );
+    let pid = held(&record, "server:svc");
+    let (_, read) = from_the_read(&record, "servers");
+    assert!(
+        read.contains(&pid),
+        "the held stand-in {pid} was not in what the exit read ({read:?}): {record:#?}\n{}",
+        ended.stderr
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the held stand-in: {pid})\n{record:#?}\n{}",
+        ended.left,
+        ended.stderr
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_850_no_worker_starts_after_a_panics_kill() {
+    // F2 for the executor (#850): the pool replaces a worker that ended. A
+    // worker runs the client's loop; once it is busy the panic comes, and
+    // the exit is held 300 ms after its kill (test-hooks builds). The
+    // kill ends the busy worker, its run fails, and the pool starts another
+    // while the exit goes on. By rules 1 and 2 of 8286965335 no child is
+    // spawned after the exit read its registry, by `serve`'s record.
+    // Nothing is left either way, and the row holds that too: a new worker
+    // is idle, and reads its input, so it ends when `serve` has exited.
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path(), "code", "");
+    let busy = dir.path().join("busy.pid");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_TEST_PANIC", "serving")
+        .env("CALLGATE_TEST_PANIC_AFTER", &busy)
+        .env("CALLGATE_TEST_EXIT_RECORD", dir.path().join(EXIT_RECORD))
+        .env("CALLGATE_TEST_EXIT_HOLD_MS", "300");
+    let watching = tokio::spawn(busy_worker(
+        dir.path().canonicalize().expect("the dir's path"),
+        busy.clone(),
+    ));
+    let messages = calling("execute_code", json!({"code": "while True:\n    pass\n"}));
+    let ended = run_with(command, Duration::from_secs(90), &messages).await;
+    let worker = watching.await.expect("the watcher");
+    for pid in &ended.left {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pid.to_string()])
+            .status();
+    }
+    let record = exit_record(dir.path());
+    assert_eq!(
+        ended.status.code(),
+        Some(101),
+        "{}\n{record:#?}",
+        ended.stderr()
+    );
+    let worker = worker.unwrap_or_else(|| {
+        panic!(
+            "no worker ran the script for 0.3 s of CPU within 60 s\n{}",
+            ended.stderr()
+        )
+    });
+    let (_, read) = from_the_read(&record, "children");
+    assert!(
+        read.contains(&worker),
+        "the busy worker {worker} was not in what the exit read ({read:?}): {record:#?}"
+    );
+    no_spawn_after_the_read(&record, "children", "child");
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?}\n{record:#?}\n{}",
+        ended.left,
+        ended.stderr()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_850_a_worker_spawned_and_not_yet_entered_is_read_by_a_panics_kill() {
+    // F1 for the executor (#850): the pool's one worker is held after its
+    // process runs and before it is entered (test-hooks builds), until the
+    // panic's kill has begun, and 20 ms more. By rule 3 of 8286965335 the
+    // exit waits for it, so the worker is in what the exit read. A worker
+    // held here cannot be left, and the row holds that too: it has not
+    // been given a run, so it reads its input, and that ends with `serve`.
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path(), "code", "[execute]\npool_size = 1\n");
+    let record_file = dir.path().join(EXIT_RECORD);
+    let go = dir.path().join("held");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_TEST_PANIC", "serving")
+        .env("CALLGATE_TEST_PANIC_AFTER", &go)
+        .env("CALLGATE_TEST_EXIT_RECORD", &record_file)
+        .env("CALLGATE_TEST_HOLD_ENTRY", "child:callgate-worker");
+    // The panic comes once the worker's spawn is held.
+    let watching = {
+        let dir = dir.path().to_owned();
+        tokio::spawn(async move {
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(60) {
+                if exit_record(&dir)
+                    .iter()
+                    .any(|line| line.starts_with("hold child:callgate-worker "))
+                {
+                    std::fs::write(dir.join("held"), b"").expect("let the panic come");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    };
+    let ended = run_with(command, WAITING, &[]).await;
+    watching.await.expect("the watcher");
+    for pid in &ended.left {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pid.to_string()])
+            .status();
+    }
+    let record = exit_record(dir.path());
+    assert_eq!(
+        ended.status.code(),
+        Some(101),
+        "{}\n{record:#?}",
+        ended.stderr()
+    );
+    let pid = held(&record, "child:callgate-worker");
+    let (_, read) = from_the_read(&record, "children");
+    assert!(
+        read.contains(&pid),
+        "the held worker {pid} was not in what the exit read ({read:?}): {record:#?}\n{}",
+        ended.stderr()
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the held worker: {pid})\n{record:#?}\n{}",
+        ended.left,
+        ended.stderr()
+    );
+}

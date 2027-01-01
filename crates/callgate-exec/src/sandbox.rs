@@ -695,6 +695,10 @@ static SENT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// atomic load and one system call; the servers' kill accepts the same
 /// window (`group.rs`).
 pub fn kill_all_now() {
+    // #850 (test-hooks builds only): the record of the exits with no stop
+    // has what the registry holds as it is read.
+    #[cfg(feature = "test-hooks")]
+    callgate_proto::test_exit::record_read("children", &CHILDREN);
     CHILDREN.each(kill_now);
 }
 
@@ -742,9 +746,21 @@ impl Owned {
         // stays in `serve`'s session, and holds no terminal.
         #[cfg(unix)]
         command.process_group(0);
+        // #850 (test-hooks builds only): the record of the exits with no
+        // stop has each spawn, just before it, and a test can hold one after
+        // it, its child running and not yet entered.
+        #[cfg(feature = "test-hooks")]
+        let program = std::path::Path::new(command.as_std().get_program())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        #[cfg(feature = "test-hooks")]
+        callgate_proto::test_exit::record(&format!("spawn child {program}"));
         let child = command
             .spawn()
             .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        #[cfg(feature = "test-hooks")]
+        callgate_proto::test_exit::hold_before_entry(&format!("child:{program}"), child.id());
         let entered = child.id().and_then(|id| i32::try_from(id).ok());
         let mut owned = Owned {
             child: Some(child),

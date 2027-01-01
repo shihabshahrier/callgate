@@ -60,10 +60,16 @@ pub use redaction::redact_panic_message;
 /// at most half a second (#673). It takes no lock, allocates nothing and
 /// awaits nothing.
 pub fn kill_children() {
+    // #850 (test-hooks builds only): the record of the exits with no stop
+    // has where the kill begins; a test can hold the exit after it.
+    #[cfg(feature = "test-hooks")]
+    callgate_proto::test_exit::record("exit");
     // The executor's registry is Unix only, as its sandbox is (#602).
     #[cfg(unix)]
     callgate_exec::kill_all_children_now();
     callgate_mcp::kill_all_servers_now();
+    #[cfg(feature = "test-hooks")]
+    callgate_proto::test_exit::hold_after_kill();
 }
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
