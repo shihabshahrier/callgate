@@ -416,8 +416,9 @@ def test_ben_004_824_the_macos_workflow_runs_by_dispatch_only_with_no_secret() -
     assert job["permissions"] == {"contents": "read"}
     assert isinstance(job.get("timeout-minutes"), int)
     assert "secrets." not in text and "github.token" not in text
+    # Each line is `owner/name: why`.
     allowed = {
-        line.strip()
+        line.split(":", 1)[0].strip()
         for line in (REPO / ".github" / "allowed-actions.txt").read_text().splitlines()
         if line.strip() and not line.startswith("#")
     }
