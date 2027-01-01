@@ -42,6 +42,7 @@ from callgate_bench.keys import keys_file
 from callgate_bench.ledger import record_identity
 from callgate_bench.results import invalid_at
 from callgate_bench.scan import (
+    DATA_VOLUME,
     Scanner,
     private_names_file,
     read_key_values,
@@ -1069,6 +1070,14 @@ _KEEP_TREE = allowlist.Node(verdict="keep-tree")
 # home in the same path, so always after a slash (8272269530). A relative
 # `../` at the start of another path cannot lead out of one.
 _DOT_DOT = re.compile(r"/\.\.")
+# A listing change's path (8276546589, 8276586709), and the runner's names
+# for `bench`'s per-user folders, which no root of the closed list needs.
+_LISTING_PATH = re.compile(r"canaries\.listing\.changed\[\d+\]\.path")
+# A macOS round's process line (8284236960), and a watched file's path
+# (8284963998, ruling 2).
+_PROCESS_LINE = re.compile(r"processes\.unplaced\[\d+\]")
+_FILE_PATH = re.compile(r"canaries\.files\[\d+\]\.path")
+_BENCH_FOLDERS = ("@BENCH_TEMP@", "@BENCH_CACHE@", "@BENCH_USER@")
 
 
 class EscapeCheck(Check):
@@ -1090,10 +1099,20 @@ class EscapeCheck(Check):
         homes = "|".join(map(re.escape, allowed.escape_homes))
         paths = "|".join(map(re.escape, allowed.escape_paths))
         addresses = "|".join(map(re.escape, allowed.escape_addresses))
-        self.homes = re.compile(rf"(?<![\w.\-~/>])(?:{homes})(?![\w.\-~])")
+        # A place starts where no path or name goes on, or right after a
+        # written `\n`, `\r` or `\t`, which the common scan reads as a space
+        # (8273588434).
+        starts = r"(?:(?<![\w.\-~/>])|(?<=\\[nrt]))"
+        self.homes = re.compile(rf"{starts}(?:{homes})(?![\w.\-~])")
         self.exact = re.compile(
-            rf"(?<![\w.\-~/>])(?:{paths})(?!{path})|(?<![\w.])(?:{addresses})(?!\w|\.\d)"
+            rf"{starts}(?:{paths})(?!{path})|(?:(?<![\w.])|(?<=\\[nrt]))(?:{addresses})(?!\w|\.\d)"
         )
+        self.listing_roots = allowed.escape_listing_roots
+        runner_homes = "|".join(map(re.escape, allowed.escape_process_homes))
+        self.process_homes = re.compile(rf"{starts}(?:{runner_homes})")
+        self.watched_places = allowed.escape_watched_places
+        # The platform of the evidence being read, for its process lines.
+        self._platform: str | None = None
 
     def may_be_absent(self, path: str) -> bool:
         # A raw capture never leaves the machine that ran the round: a
@@ -1101,8 +1120,56 @@ class EscapeCheck(Check):
         parts = path.split("/")
         return path.startswith(RAW) and all(part not in ("", ".", "..") for part in parts)
 
+    def _listing_path(self, file: str, line: int, path: str, value: str) -> str:
+        """A listing change's path, its data volume's prefix taken off
+        (8276546589, 8276586709): a root of the closed list or under one,
+        whose root is then no place of the machine's, or one of the runner's names
+        for `bench`'s folders. Anything else, or a path with a `..` part, is
+        refused; what is left is scanned like any other text."""
+        # Only a macOS attempt's evidence has a listing (8286991494): in any
+        # other, no root and no name of `bench`'s folders lets a path by.
+        if self._platform == "macos" and not any(
+            _DOT_DOT.search(form) for form in (value, unquote(value))
+        ):
+            if any(value == name or value.startswith(name + "/") for name in _BENCH_FOLDERS):
+                return value
+            for root in self.listing_roots:
+                # The place itself, or anything under it.
+                if value == root.rstrip("/") or value.startswith(root):
+                    return " " + value[len(root) :]
+        self.refuse(file, line, path, "listing-root")
+        return value
+
     def _scan(self, file: str, line: int, value: Any, path: str, suites: Any) -> None:
         if isinstance(value, str):
+            # The harness's own places are compared without the data
+            # volume's prefix, as the common scan reads them (8276639827).
+            value = DATA_VOLUME.sub("", value)
+            if _LISTING_PATH.fullmatch(path) and file.endswith("/evidence.json"):
+                value = self._listing_path(file, line, path, value)
+            if (
+                _FILE_PATH.fullmatch(path)
+                and file.endswith("/evidence.json")
+                and self._platform == "macos"
+                and not any(_DOT_DOT.search(form) for form in (value, unquote(value)))
+            ):
+                # A place of the fixed list, itself or under it, is no place
+                # of ours in a macOS round's watched file; what follows it is
+                # scanned as any text (8284963998, ruling 2).
+                for place in self.watched_places:
+                    if value == place or value.startswith(place + "/"):
+                        value = " " + value[len(place) :]
+                        break
+            if (
+                _PROCESS_LINE.fullmatch(path)
+                and file.endswith("/evidence.json")
+                and self._platform == "macos"
+                and not any(_DOT_DOT.search(form) for form in (value, unquote(value)))
+            ):
+                # The hosted runner's home is no place of ours in a macOS
+                # round's process line; what follows it is scanned as any
+                # text (8284236960).
+                value = self.process_homes.sub(" ", value)
             # Fail-safe (8272088466, narrowed in 8272269530): a text with a
             # slash followed by two dots anywhere, as written or percent-decoded
             # once as the common scan reads it, may lead out of a home of
@@ -1147,6 +1214,8 @@ class EscapeCheck(Check):
             else:
                 value = self._whole(name)
                 if value is not None:
+                    # Set for each file before it is read.
+                    self._platform = value.get("platform") if isinstance(value, dict) else None
                     self._value(name, 1, value, self.allowed.escape[kind.removesuffix(".json")])
         for name in self.found:
             if name not in known:
