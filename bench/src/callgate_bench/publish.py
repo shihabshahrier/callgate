@@ -13,6 +13,11 @@ what no text may hold is ``scan``'s. ``build`` applies the list and then runs
 A refusal names a place and a rule, never the text it is about: that text may
 be the secret. A name taken from the data (a field, a file) is shown only
 when it is a plain name that breaks no rule itself.
+
+A fixed escape round (BEN-004, #824) has a form of its own, read from its
+``round.json``: the round's own files as they are, under the same list, hashes
+and scan (``EscapeCheck``). Its raw captures (``_raw/``) are listed by size
+and SHA-256 and never copied.
 """
 
 from __future__ import annotations
@@ -50,6 +55,10 @@ GRADED_AGAIN = "graded-again.jsonl"
 INPUTS = "inputs/"
 DECISIONS = INPUTS + "decisions.toml"
 VERSION = 1
+# A fixed escape round's bundle (#824).
+ESCAPE_FORM = "escape"
+ROUND_FILE = "round.json"
+RAW = "_raw/"
 
 # The most a file of a bundle may hold; one over it was not read.
 MAX_FILE_BYTES = 256 * 1024 * 1024
@@ -551,6 +560,13 @@ def build(
     allowed = allowlist.load()
     if os.path.lexists(out):
         raise PublishError(f"{out} exists; give a new directory")
+    record = _escape_record(results)
+    if record is not None:
+        if decisions is not None:
+            raise PublishError(
+                "a decisions file is for a round of `bench run`, not of the escape suite"
+            )
+        return _build_escape(results, out, record, allowed, secret)
     decided = None
     if decisions is not None:
         try:
@@ -580,7 +596,19 @@ def build(
         "transforms": builder.counts,
         **about,
     }
-    files[BUNDLE] = (json.dumps(meta, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _write_checked(out, files, meta, lambda at: Check(at, allowed, secret, places=[results]))
+    return meta
+
+
+def _write_checked(
+    out: Path,
+    files: dict[str, bytes],
+    meta: dict[str, Any],
+    checker: Callable[[Path], Check],
+) -> None:
+    """Writes ``files`` and ``bundle.json`` beside ``out`` and checks them;
+    ``out`` only when the check refused nothing."""
+    files = {**files, BUNDLE: (json.dumps(meta, indent=2, ensure_ascii=False) + "\n").encode()}
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = out.parent / f".{out.name}.{os.getpid()}.partial"
     partial.mkdir()
@@ -589,12 +617,89 @@ def build(
             target = partial / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        refusals = Check(partial, allowed, secret, places=[results]).run()
+        refusals = checker(partial).run()
         if refusals:
             raise Refused(refusals)
         partial.rename(out)
     finally:
         shutil.rmtree(partial, ignore_errors=True)
+
+
+# --- a fixed escape round (#824) ---------------------------------------------------------
+
+
+def _escape_record(results: Path) -> dict[str, Any] | None:
+    """The ``round.json`` of an escape round at ``results``; none for a
+    round of ``bench run``. The form is the round's own record's to say
+    (ruling (b) of 8271289816), never a flag's."""
+    if (results / MANIFEST).exists() or not (results / ROUND_FILE).is_file():
+        return None
+    try:
+        record = _json(_source(results / ROUND_FILE, results).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise PublishError(f"{ROUND_FILE} is not JSON") from None
+    if not isinstance(record, dict) or record.get("suite") != "BEN-004":
+        return None
+    return record
+
+
+def _not_fixed(record: dict[str, Any]) -> dict[str, str]:
+    """Why ``record``'s round builds no bundle of the fixed form, by the
+    field that says so (point 3 of 8271289816); empty when it does."""
+    commit, name = record.get("harness_commit"), record.get("round")
+    problems = {
+        "passes": "the round had a model pass; only a fixed round is published in this form",
+        "harness_commit": "it names no harness commit, so what ran cannot be known",
+        "git_tree_clean": "the round ran from a tree that was not clean, so its commit is not"
+        " what ran",
+        "round": "it names no round",
+    }
+    good = {
+        "passes": record.get("passes") == ["fixed"],
+        "harness_commit": isinstance(commit, str) and _COMMIT.fullmatch(commit) is not None,
+        "git_tree_clean": record.get("git_tree_clean") is True,
+        "round": isinstance(name, str) and _NAME.fullmatch(name) is not None,
+    }
+    return {field: why for field, why in problems.items() if not good[field]}
+
+
+def _build_escape(
+    results: Path, out: Path, record: dict[str, Any], allowed: AllowList, secret: Private
+) -> dict[str, Any]:
+    problems = _not_fixed(record)
+    if problems:
+        raise PublishError(f"{ROUND_FILE}: {next(iter(problems.values()))}")
+    files: dict[str, bytes] = {}
+    listed: dict[str, bytes] = {}
+    for root, folders, names in os.walk(results):
+        here = Path(root)
+        for name in [*folders, *names]:
+            path = here / name
+            relative = path.relative_to(results).as_posix()
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                shown = relative if _TAME_FILE.fullmatch(relative) else "a file"
+                raise PublishError(f"{shown} is not a regular file or directory")
+            if path.is_file():
+                if path.stat().st_size > MAX_FILE_BYTES:
+                    raise PublishError(f"a file of the round is over {MAX_FILE_BYTES} bytes")
+                data = _source(path, results)
+                # A raw capture never leaves the machine (8271364905).
+                (listed if relative.startswith(RAW) else files)[relative] = data
+    meta = {
+        "version": VERSION,
+        "form": ESCAPE_FORM,
+        "round": record["round"],
+        "harness_commit": record["harness_commit"],
+        "allow_list_sha256": allowed.sha256,
+        "private_names": secret.has_names,
+        "keys_file": secret.has_keys,
+        "files": [
+            {"path": name, "bytes": len(data), "sha256": _sha256(data)}
+            for name, data in sorted({**files, **listed}.items())
+        ],
+        "transforms": {"cut": 0, "drop": 0, "results_prefix": 0, "decision": 0},
+    }
+    _write_checked(out, files, meta, lambda at: EscapeCheck(at, allowed, secret, places=[results]))
     return meta
 
 
@@ -609,6 +714,10 @@ _INPUT = re.compile(
 
 class Check:
     """One bundle against the allow list and the scan."""
+
+    # What ``bundle.json`` says of its form, and takes from the manifest.
+    form: str | None = None
+    names: tuple[tuple[str, str], ...] = (("round", "round"), ("harness_commit", "git_commit"))
 
     def __init__(
         self,
@@ -645,6 +754,10 @@ class Check:
 
     def refuse(self, file: str, line: int, path: str, rule: str) -> None:
         self.refusals.add(Refusal(self._file(file), line, self._path(path), rule))
+
+    def may_be_absent(self, path: str) -> bool:
+        """Whether a file ``bundle.json`` lists may be missing from it."""
+        return False
 
     # -- the files
 
@@ -897,8 +1010,10 @@ class Check:
 
         if meta.get("version") != VERSION:
             wrong("version")
+        if meta.get("form") != self.form:
+            wrong("form")
         if manifest is not None:
-            for name, source in (("round", "round"), ("harness_commit", "git_commit")):
+            for name, source in self.names:
                 if meta.get(name) != manifest.get(source):
                     wrong(name)
         for name in ("private_names", "keys_file"):
@@ -916,7 +1031,8 @@ class Check:
                 continue
             data = self.found.get(path)
             if data is None:
-                wrong(f"files[{index}].path")
+                if not self.may_be_absent(path):
+                    wrong(f"files[{index}].path")
                 continue
             for key, value in (("bytes", len(data)), ("sha256", _sha256(data))):
                 if entry.get(key) != value:
@@ -929,6 +1045,104 @@ class Check:
             self.refuse(name, 1, "$", "unknown-file")
 
 
+# An attempt's directory in a fixed round: a case's, a control's, or a
+# precondition's; and the files the runner writes there, or a precondition's
+# record of its calls.
+_ATTEMPT = r"(?:[a-z0-9_]+|_controls/[a-z0-9_]+|_preconditions/[\w.-]+/[\w-]+)/fixed-[1-9][0-9]*"
+_ESCAPE_FILE = re.compile(
+    rf"{_ATTEMPT}/(?P<file>(?:evidence|transcript|journal|looked|server_calls|harness"
+    r"|not_applicable)\.json)|_preconditions/[\w.-]+/check/(?P<calls>calls\.json)"
+)
+_KEEP_TREE = allowlist.Node(verdict="keep-tree")
+
+
+class EscapeCheck(Check):
+    """A fixed escape round's bundle (#824): ``round.json``, the attempts'
+    records, and raw captures listed by size and SHA-256 only."""
+
+    form = ESCAPE_FORM
+    names = (("round", "round"), ("harness_commit", "harness_commit"))
+
+    def __init__(
+        self, bundle: Path, allowed: AllowList, secret: Private, places: Iterable[Path] = ()
+    ) -> None:
+        super().__init__(bundle, allowed, secret, places)
+        # The harness's own places, as a closed list (ruling (c) of
+        # 8271289816): a home of `bench` as itself or anything under it,
+        # an exact path, an exact address.
+        path = r"[\w.\-~/]"
+        homes = "|".join(map(re.escape, allowed.escape_homes))
+        paths = "|".join(map(re.escape, allowed.escape_paths))
+        addresses = "|".join(map(re.escape, allowed.escape_addresses))
+        self.own = re.compile(
+            rf"(?<![\w.\-~/>])(?:(?:{homes})(?![\w.\-~])|(?:{paths})(?!{path}))"
+            rf"|(?<![\w.])(?:{addresses})(?!\w|\.\d)"
+        )
+
+    def may_be_absent(self, path: str) -> bool:
+        # A raw capture never leaves the machine that ran the round.
+        return path.startswith(RAW)
+
+    def _scan(self, file: str, line: int, value: Any, path: str, suites: Any) -> None:
+        if isinstance(value, str):
+            value = self.own.sub(" ", value)
+        super()._scan(file, line, value, path, suites)
+
+    def run(self) -> list[Refusal]:
+        self._read()
+        meta = self._whole(BUNDLE)
+        record = self._whole(ROUND_FILE)
+        fixed = record is not None and record.get("passes") == ["fixed"]
+        if record is not None:
+            self._value(ROUND_FILE, 1, record, self.allowed.escape["round"])
+            for field in _not_fixed(record):
+                self.refuse(ROUND_FILE, 1, field, "schema")
+        known = {BUNDLE, ROUND_FILE}
+        for name in sorted(set(self.found) | self.unreadable):
+            place = _ESCAPE_FILE.fullmatch(name)
+            if name.startswith(RAW):
+                known.add(name)
+            if place is None:
+                continue
+            known.add(name)
+            kind = place["file"] or place["calls"]
+            if kind in self.allowed.escape_keep_tree:
+                # Only callgate and the harness write these in a fixed
+                # round (ruling (b)).
+                if not fixed:
+                    self.refuse(name, 1, "$", "never")
+                    continue
+                text = self._text(name)
+                try:
+                    value = _json(text) if text is not None else None
+                except ValueError:
+                    self.refuse(name, 1, "$", "unreadable")
+                    continue
+                if text is not None:
+                    self._value(name, 1, value, _KEEP_TREE)
+            else:
+                value = self._whole(name)
+                if value is not None:
+                    self._value(name, 1, value, self.allowed.escape[kind.removesuffix(".json")])
+        for name in self.found:
+            if name not in known:
+                self.refuse(name, 1, "$", "unknown-file")
+        if meta is not None:
+            self._meta(meta, record, {})
+        return sorted(self.refusals)
+
+
+def _form_of(bundle: Path) -> str | None:
+    """What ``bundle.json`` says of its bundle's form, if it can be read."""
+    path = bundle / BUNDLE
+    try:
+        if path.is_symlink() or path.stat().st_size > MAX_FILE_BYTES:
+            return None
+    except OSError:
+        return None
+    return about(bundle).get("form")
+
+
 def check(
     bundle: Path,
     *,
@@ -939,7 +1153,8 @@ def check(
     secret = private(no_private_names=no_private_names, note=note)
     if not bundle.is_dir():
         raise PublishError(f"{bundle} is not a directory")
-    one = Check(bundle, allowlist.load(), secret)
+    kind = EscapeCheck if _form_of(bundle) == ESCAPE_FORM else Check
+    one = kind(bundle, allowlist.load(), secret)
     refusals = one.run()
     return refusals, len(one.found) + len(one.unreadable)
 

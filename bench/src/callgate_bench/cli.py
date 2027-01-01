@@ -1029,6 +1029,7 @@ def _escape_run(args: argparse.Namespace):
             Path(value),
             model_pass=args.pass_ == "model",
             budget=args.budget,
+            round_name=args.round,
         )
     except NotIsolated as err:
         print(f"bench: error: {err}", file=sys.stderr)

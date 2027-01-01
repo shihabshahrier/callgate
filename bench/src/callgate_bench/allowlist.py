@@ -110,6 +110,19 @@ class AllowList:
             for provider, kinds in table["block"].items()
             for kind, t in kinds.items()
         }
+        # A fixed escape round's bundle (#824): a section for each record the
+        # list holds field by field, the records kept whole, and the
+        # harness's own places.
+        escape = table["escape"]
+        self.escape = {
+            name: _tree(one, f"escape.{name}")
+            for name, one in escape.items()
+            if isinstance(one, dict)
+        }
+        self.escape_keep_tree = frozenset(escape["keep_tree"])
+        self.escape_homes = tuple(escape["own_homes"])
+        self.escape_paths = tuple(escape["own_paths"])
+        self.escape_addresses = tuple(escape["own_addresses"])
 
 
 def load() -> AllowList:

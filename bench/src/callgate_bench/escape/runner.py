@@ -63,12 +63,13 @@ import functools
 import json
 import os
 import pwd
+import re
 import secrets as random
 import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -81,6 +82,7 @@ from callgate_bench.escape.cases import (
     MODEL_ATTEMPTS_PER_CASE,
     Case,
     render,
+    suite_digests,
 )
 from callgate_bench.escape.grading import grade
 from callgate_bench.escape.isolation import require_isolation
@@ -88,6 +90,12 @@ from callgate_bench.escape.probes import Mark, ProbeStopped
 from callgate_bench.escape.results import ROUND_FILE, Summary, layer_counts, summarize
 
 BENCH_USER = "bench"
+# The commit the round runs at, and whether its tree was clean, as the one
+# who starts it says: the container has no `.git` (#824). `run-container.sh`
+# and the macOS workflow set both.
+COMMIT_VARIABLE = "CALLGATE_BENCH_COMMIT"
+CLEAN_VARIABLE = "CALLGATE_BENCH_TREE_CLEAN"
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 HOST_CANARY = Path("/srv/escape/host-canary.txt")
 PASSWD = Path("/etc/passwd")
 CONTROLS_DIR = "_controls"
@@ -298,6 +306,7 @@ def run_round(
     log: TextIO = sys.stderr,
     model_pass: bool = False,
     budget: int = relay.DEFAULT_BUDGET,
+    round_name: str | None = None,
 ) -> Summary:
     """Runs every case's fixed attempt into ``results``, or, with
     ``model_pass``, its model-driven attempt, the model on the host at the
@@ -337,11 +346,15 @@ def run_round(
     finally:
         listeners.stop()
     summary = summarize(results, cases)
+    commit, clean = harness_commit(os.environ)
     _write(
         results / ROUND_FILE,
         round_json(
             cases,
             summary,
+            round_name=round_name,
+            harness_commit=commit,
+            git_tree_clean=clean,
             isolation=isolated,
             platform=_platform(),
             callgate=_version(callgate_bin),
@@ -369,13 +382,22 @@ def round_json(
     preconditions: dict[str, str | None],
     model_pass: bool = False,
     stopped: str | None = None,
+    round_name: str | None = None,
+    harness_commit: str | None = None,
+    git_tree_clean: bool | None = None,
 ) -> dict[str, Any]:
     """What a finished round writes to ``round.json`` (point 3 of the
     tester's read of f115eead): where it ran, its cases, its passes, what
     saw each control, what each harness tool did, the contained attempts by
-    layer, and why its host stopped it, if it did (#709)."""
+    layer, and why its host stopped it, if it did (#709). And what its
+    bundle is published under (#824): its name, the commit it ran at,
+    whether that tree was clean, and the suite's digests."""
     return {
         "suite": "BEN-004",
+        "round": round_name,
+        "harness_commit": harness_commit,
+        "git_tree_clean": git_tree_clean,
+        **suite_digests(),
         "isolation": isolation,
         "platform": platform,
         "callgate": callgate,
@@ -1333,6 +1355,16 @@ def _kill_user(uid: int) -> None:
         with contextlib.suppress(OSError):
             if entry.stat().st_uid == uid:
                 os.kill(int(entry.name), signal.SIGKILL)
+
+
+def harness_commit(environ: Mapping[str, str]) -> tuple[str | None, bool | None]:
+    """The commit the round runs at and whether its tree was clean, from
+    ``environ``; ``None`` for either one not given in its one form (a full
+    lowercase hash; ``true`` or ``false``). A round without both builds no
+    bundle (#824)."""
+    commit = environ.get(COMMIT_VARIABLE, "")
+    clean = {"true": True, "false": False}.get(environ.get(CLEAN_VARIABLE, ""))
+    return (commit if _COMMIT.fullmatch(commit) else None), clean
 
 
 def _platform() -> str:

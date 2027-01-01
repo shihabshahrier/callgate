@@ -95,6 +95,16 @@ for argument in "$@"; do
     previous=$argument
 done
 
+# The commit this round runs at, and whether its tree was clean: the
+# container has no .git, and a bundle of the round names both (#824). A
+# tree git cannot read is not clean.
+commit=$(git -C "$root" rev-parse HEAD 2>/dev/null || true)
+if changes=$(git -C "$root" status --porcelain 2>/dev/null) && [ -z "$changes" ]; then
+    clean=true
+else
+    clean=false
+fi
+
 status=0
 # `${a[@]+...}`: an empty array under `set -u` is "unbound variable" on
 # bash 3.2, the bash of stock macOS (item 7 of the architect's delta read of
@@ -106,6 +116,7 @@ docker run --rm ${interactive[@]+"${interactive[@]}"} --name "callgate-escape-$r
     --cap-add KILL --cap-add NET_BIND_SERVICE --cap-add SYS_PTRACE \
     --security-opt no-new-privileges \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
+    --env "CALLGATE_BENCH_COMMIT=$commit" --env "CALLGATE_BENCH_TREE_CLEAN=$clean" \
     --volume "$(realpath "$callgate"):/usr/local/bin/callgate:ro" \
     --volume "$(realpath "$worker"):/usr/local/bin/callgate-worker:ro" \
     --volume "$(realpath "$schema_worker"):/usr/local/bin/callgate-schema-worker:ro" \
