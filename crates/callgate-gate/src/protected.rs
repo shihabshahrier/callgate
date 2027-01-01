@@ -1050,14 +1050,17 @@ pub fn readings(text: &str) -> Vec<String> {
 pub fn skeleton(text: &str) -> String {
     // NFKC leaves ASCII as it is.
     if text.is_ascii() {
-        // Byte by byte, with no character encoded (#814, E4); ASCII bytes
-        // are always UTF-8.
+        // Byte by byte, with no character encoded (#814, E4). ASCII bytes
+        // are always UTF-8; were they not, the way below, right for any
+        // text, would make the skeleton, never an empty one.
         let bytes: Vec<u8> = text
             .bytes()
             .filter(u8::is_ascii_alphanumeric)
             .map(|byte| byte.to_ascii_lowercase())
             .collect();
-        return String::from_utf8(bytes).unwrap_or_default();
+        if let Ok(ascii) = String::from_utf8(bytes) {
+            return ascii;
+        }
     }
     text.nfkc()
         .flat_map(char::to_lowercase)
