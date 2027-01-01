@@ -28,6 +28,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::watch;
 
 use crate::support::{callgate_with_env, journal_entries};
 
@@ -42,6 +43,8 @@ enum Fate {
     Answers,
     /// Ends the session: HTTP 404, and the request is not taken.
     Ends,
+    /// Answers it once the row says so ([`Svc::release`]).
+    Held,
     /// Another status, and nothing said of whether the call ran. A redirect
     /// leads to another origin, which callgate does not follow.
     Status(u16),
@@ -70,6 +73,8 @@ struct State {
     /// How long it takes over a listing, and over the 404 of a call.
     list_takes: Duration,
     ended_takes: Duration,
+    /// The 404 of a call waits, as [`Fate::Held`] does.
+    ended_held: bool,
     /// No session at all: no answer names one.
     sessionless: bool,
     /// The session it knows, and how many it has given.
@@ -78,6 +83,12 @@ struct State {
     /// What it does with the next POSTs; answered, once empty.
     calls: VecDeque<Fate>,
     lists: VecDeque<Fate>,
+    /// Whether what is held is answered now, and how many requests came: a
+    /// row waits for either, so what it needs in order is.
+    released: watch::Sender<bool>,
+    /// Whether the request being answered is held.
+    holding: bool,
+    requests: watch::Sender<usize>,
     /// Every request, as `<method or tool> s<session>`, and `ran <tool>` for
     /// each call it ran.
     log: Vec<String>,
@@ -149,6 +160,25 @@ impl Svc {
     fn log(&self) -> Vec<String> {
         self.with(|state| state.log.clone())
     }
+
+    /// Answers what is held, now and from now on.
+    fn release(&self) {
+        self.with(|state| state.released.send_replace(true));
+    }
+
+    /// Waits until the server has seen what `seen` looks for, by the
+    /// requests that come.
+    async fn until(&self, what: &str, seen: impl Fn(&Svc) -> bool) {
+        let mut requests = self.with(|state| state.requests.subscribe());
+        let met = async {
+            while !seen(self) {
+                requests.changed().await.expect("the server runs");
+            }
+        };
+        if tokio::time::timeout(LIMIT, met).await.is_err() {
+            panic!("the server did not see {what}: {:?}", self.log());
+        }
+    }
 }
 
 /// Answers the one request of a connection.
@@ -171,16 +201,23 @@ async fn one_request(stream: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
             .strip_prefix("mcp-session-id: s")
             .and_then(|id| id.trim().parse::<usize>().ok())
     });
-    let (answer, takes) = {
-        let answer = answer(&request, session, &state);
-        let state = state.lock().expect("the state");
+    let (answer, takes, held) = {
+        let mut state = state.lock().expect("the state");
+        state.holding = false;
+        let answer = answer(&request, session, &mut state);
+        let ended = request["method"] == "tools/call" && matches!(answer, Some((404, ..)));
+        let held = state.holding || (state.ended_held && ended);
+        state.requests.send_modify(|requests| *requests += 1);
         let takes = match (request["method"].as_str(), &answer) {
             (Some("tools/list"), _) => state.list_takes,
             (Some("tools/call"), Some((404, ..))) => state.ended_takes,
             _ => Duration::ZERO,
         };
-        (answer, takes)
+        (answer, takes, held.then(|| state.released.subscribe()))
     };
+    if let Some(mut released) = held {
+        let _ = released.wait_for(|released| *released).await;
+    }
     tokio::time::sleep(takes).await;
     let Some((status, kind, session, body)) = answer else {
         // Held open, unanswered, until the client goes.
@@ -218,9 +255,8 @@ type Answer = (u16, &'static str, Option<usize>, String);
 
 /// The answer to `request` in `session`: `None` for none at all, status 0
 /// for a connection that is cut.
-fn answer(request: &Value, session: Option<usize>, state: &Mutex<State>) -> Option<Answer> {
+fn answer(request: &Value, session: Option<usize>, state: &mut State) -> Option<Answer> {
     const JSON: &str = "application/json";
-    let mut state = state.lock().expect("the state");
     let result = |result: Value| {
         let body = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
         Some((200, JSON, None, body.to_string()))
@@ -283,6 +319,7 @@ fn answer(request: &Value, session: Option<usize>, state: &Mutex<State>) -> Opti
         Some(Fate::Unreadable) => {
             return Some((200, "text/event-stream", None, UNREADABLE.into()));
         }
+        Some(Fate::Held) => state.holding = true,
         Some(Fate::Answers) | None => {}
     }
     if is_call {
@@ -334,6 +371,18 @@ impl Setup {
     fn pin(&self, tools: &[Value]) {
         let tools = serde_json::from_value(json!(tools)).expect("the tools");
         let lock = callgate_testkit::home::lock_text(&[("svc".to_owned(), tools)]);
+        std::fs::write(self.path().join("callgate.lock"), lock).expect("the lock");
+    }
+
+    /// Pins the tools of each of `servers`, all of them [`Svc`]s.
+    fn pin_each(&self, servers: &[&str]) {
+        let tools: Vec<rmcp::model::Tool> =
+            serde_json::from_value(json!(pinned())).expect("the tools");
+        let servers: Vec<_> = servers
+            .iter()
+            .map(|server| ((*server).to_owned(), tools.clone()))
+            .collect();
+        let lock = callgate_testkit::home::lock_text(&servers);
         std::fs::write(self.path().join("callgate.lock"), lock).expect("the lock");
     }
 
@@ -614,22 +663,44 @@ async fn con_005_a_batch_that_meets_one_ended_session_is_made_once_each() {
 /// allowed calls are on the connection's queue, so one can end the script
 /// while a call is between its two POSTs. That call gets no second POST. It
 /// is `abandoned` and its outcome reads as unknown, the safe side.
+///
+/// Nothing in callgate orders a refusal and the first POST of a call queued
+/// before it (#806), so the row does. Outcomes reach the script in the order
+/// of its calls, and the first of them is of a server that answers once
+/// `svc` has the POST and the check's listing. That listing is answered
+/// after the script's end, so a call still under way would be sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_a_script_that_ends_during_a_calls_check_sends_it_no_more() {
-    let setup = Setup::new("code", "50s", "").await;
+    let gate = Svc::start().await;
+    gate.with(|state| state.calls.push_back(Fate::Held));
+    let keys = format!("\n[server.gate]\nurl = {:?}", gate.url);
+    let setup = Setup::new("code", "50s", &keys).await;
+    setup.pin_each(&["gate", "svc"]);
     setup.svc.with(|state| {
         state.ttl_ms = 600_000;
         state.calls.push_back(Fate::Ends);
         // The script's listing is answered; the check's is held.
-        state.lists.extend([Fate::Answers, Fate::Hangs]);
+        state.lists.extend([Fate::Answers, Fate::Held]);
     });
     let (child, client) = setup.serve().await;
     // Whether the second call is refused is known only as it is made, so the
-    // script's plan does not refuse the whole script. Outcomes reach the
-    // script in the order of its calls, so the refused one is the first.
+    // script's plan does not refuse the whole script.
     let code = "import asyncio\nbad = len('x') == 1\n\
-                print(await asyncio.gather(svc.drop(bad=bad), svc.ping()))\n";
-    let answer = call(&client, "execute_code", json!({"code": code})).await;
+                print(await asyncio.gather(gate.ping(), svc.drop(bad=bad), svc.ping()))\n";
+    let script = send(&client, "execute_code", json!({"code": code}));
+    setup
+        .svc
+        .until("the call's POST and the check's listing", |svc| {
+            svc.logged("ping s1") == 1 && svc.logged("tools/list s2") == 1
+        })
+        .await;
+    gate.release();
+    let answer = script.await.expect("the script");
+    let sent = setup.svc.posts("ping");
+    setup.svc.release();
+    // Its answer comes after the held listing's, and after any second POST
+    // that listing let go.
+    let next = direct(&client, "ping").await;
     stop(child, client).await;
 
     let log = setup.svc.log();
@@ -637,8 +708,15 @@ async fn con_005_a_script_that_ends_during_a_calls_check_sends_it_no_more() {
     assert!(said.contains("script_error"), "{answer}\nsvc: {log:?}");
     assert!(said.contains("rule `bad`"), "{answer}\nsvc: {log:?}");
     assert!(said.contains("outcome unknown"), "{answer}\nsvc: {log:?}");
-    assert_eq!(setup.svc.posts("ping"), 1, "svc: {log:?}");
-    assert_eq!(setup.svc.logged("ran ping"), 0, "svc: {log:?}");
+    assert_eq!(gate.logged("ran ping"), 1, "gate: {:?}", gate.log());
+    assert_eq!(sent, 1, "svc: {log:?}");
+    // The direct call's alone.
+    assert!(
+        next.to_string().contains("ping done"),
+        "{next}\nsvc: {log:?}"
+    );
+    assert_eq!(setup.svc.posts("ping"), 2, "svc: {log:?}");
+    assert_eq!(setup.svc.logged("ran ping"), 1, "svc: {log:?}");
     let (_, results) = setup.journaled("svc.ping").await;
     let abandoned: Vec<_> = results
         .iter()
@@ -747,14 +825,23 @@ async fn con_005_calls_that_share_a_failed_listing_are_all_not_made() {
     let waiting = send(&client, "call_tool", to("refund"));
     let id = setup.pending().await;
     setup.svc.with(|state| {
-        state.list_takes = Duration::from_millis(500);
-        state.ended_takes = Duration::from_millis(300);
+        // For the calls' 404s, sent together, to be read before the listing
+        // they share fails.
+        state.list_takes = Duration::from_secs(1);
+        state.ended_held = true;
         state.calls.push_back(Fate::Ends);
         state.lists.push_back(Fate::Status(500));
     });
     let sent: Vec<_> = (0..5)
         .map(|_| send(&client, "call_tool", to("ping")))
         .collect();
+    // No call's 404 before every call's POST: one sent after the listing
+    // failed would list again.
+    setup
+        .svc
+        .until("the 5 calls", |svc| svc.logged("ping s1") == 6)
+        .await;
+    setup.svc.release();
     let mut answers = Vec::new();
     for sent in sent {
         answers.push(sent.await.expect("the call"));
