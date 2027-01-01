@@ -1288,7 +1288,9 @@ impl Decider {
         } else {
             &self.gate
         };
-        let (id, approved) = match gate.check(&self.in_force, &request, &run).await {
+        // The fixture gives the run's state, so none is read after this.
+        let paths = gate.read_paths(&self.in_force, request.shared_args()).await;
+        let (id, approved) = match gate.check(&self.in_force, &request, &paths, &run).await {
             Outcome::Allowed(permit) => (permit.decision_id().to_string(), Verdict::Allow),
             Outcome::Denied(decision) => (decision.id.to_string(), decision.verdict),
             Outcome::NeedsApproval(ticket) if call.approved => {
@@ -1678,6 +1680,7 @@ impl Expect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use callgate_testkit::gate::FixedState as _;
 
     fn fixtures(text: &str) -> Result<Fixtures, FixtureError> {
         Fixtures::parse("f.toml", text.as_bytes())
@@ -2302,7 +2305,7 @@ max_calls = 3
                 let run = RunState::new(format!("run_{i}"))
                     .calls(run_calls)
                     .taint(run_taint.iter().map(|t| (*t).to_owned()));
-                let by_gate: Seen = match gate.check(&in_force, &request, &run).await {
+                let by_gate: Seen = match gate.check_fixed(&in_force, &request, &run).await {
                     Outcome::Allowed(permit) => {
                         ("allow".into(), None, None, permit.rules().to_vec())
                     }

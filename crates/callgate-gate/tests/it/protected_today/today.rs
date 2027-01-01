@@ -1,0 +1,1726 @@
+// The protected-path check as it was before #814, kept verbatim as the
+// oracle of `protected_today.rs`: `src/protected.rs` at f8ef5a56 without its
+// test modules. Do not edit it; a change of answer is a change of the rule.
+
+//! Built-in protected paths (#297; invariant I4): no call may name
+//! callgate's own config, policy, lock, store, keys or state. A sandboxed
+//! script cannot write them, but an allowed tool of a server with file
+//! access could, so [`Gate::check`](crate::Gate::check) refuses, before the
+//! policy runs, every call whose arguments hold a string that names one,
+//! with `protected_path`. No rule, preset, grant or approval lifts it.
+//!
+//! The host gives the paths, canonical and as configured, as absolute
+//! `/`-separated text, with its working directories and home;
+//! [`ProtectedPaths::named_in`] only reads strings, never the file system
+//! (not even `std::path`, whose methods can), so the gate stays
+//! deterministic.
+//!
+//! **The skeleton rule** (probe round 3 on #309). Servers read strings in
+//! too many ways (URL parsers that drop tabs, readers that trim controls or
+//! Unicode spaces, `~` read literally, `/proc` links the kernel follows
+//! before `..`), so the check does not model the shape of a string:
+//! 1. **Readings, all linear.** The string, and the string with tab, CR
+//!    and LF dropped (as URL readers drop them), then, up to 3 rounds each,
+//!    lossy percent-decoding and lexical JSON-unescaping (`\uXXXX`, `\"`,
+//!    `\\`, `\/`, `\n` and the rest, applied as text, with no JSON parser),
+//!    each applied to every reading so far: at most [`MAX_READINGS`].
+//! 2. **The skeleton** of a reading: NFKC, lower-cased, with every
+//!    character that is not `[a-z0-9]` deleted.
+//! 3. **The file rule:** a string is refused when any reading's skeleton
+//!    contains the skeleton of a protected file's name (`callgate.toml`'s
+//!    is `callgatetoml`), whatever surrounds it: separators, quotes,
+//!    whitespace, control characters, URLs, JSON or `~`.
+//! 4. **The `/proc` and `/dev` rule:** a string is refused when any reading,
+//!    folded and with control characters removed, holds `/proc/`,
+//!    `/dev/fd`, `/dev/std`, `/dev/tcp` or `/dev/udp` anywhere, or starts
+//!    with `proc/` while a working directory is `/`. It is also refused
+//!    when the reading, or a token of it a quote-stripping, JSON or shell
+//!    reader cuts out, read as a path (absolute, or from a working
+//!    directory), normalized lexically one step at a time (`.` and
+//!    repeated `/` dropped, `..` resolved one component at a time, as the
+//!    kernel walks it), starts with one of those at any step: the kernel
+//!    follows a link when it reaches it, so `/dev/x/../fd/..` passes
+//!    `/dev/fd` before its last `..`. No link is followed, and every check
+//!    is linear.
+//! 5. **Directories:** a string is read in every way the modelled readers
+//!    read it (the oracle of the `protected_paths` fuzz target, kept in the
+//!    gate crate's `tests/it/protected_readers/readers.rs`), from any
+//!    working directory. A reading, NFKC-folded or only lower-cased, with
+//!    control characters removed or kept as the characters they are, and
+//!    with `\` as it is or read as `/`, is refused when it holds a protected
+//!    directory's absolute path anywhere (followed by `/`, a quote, `#`,
+//!    `?`, a space or its end), or when it or a token of it resolves
+//!    lexically to a protected directory or under one: as the kernel
+//!    resolves `..`, and as a URL reader does before it decodes; a relative
+//!    path from the working directory; `~` both as the home and literally.
+//!    Tokens are cut at whitespace that is not a control character (a tab
+//!    or a newline stays in its token, to be trimmed at its ends) and
+//!    separators, at separators only, both again but not at `:` (so a URL
+//!    keeps its scheme), at quotes and brackets only (as rule 4 cuts), and
+//!    at each quote mark alone (as a JSON or shell reader takes a string
+//!    out). Each reading and token is
+//!    read as it is; with what a trimming reader drops at either end taken
+//!    off (Unicode spaces, controls, U+FEFF; a U+FFFD that was in the text
+//!    is a character and stays); with only what a WHATWG URL reader drops
+//!    there taken off (C0 controls and U+0020); without the quotes around
+//!    it; each of those up to its first `?` or `#`; and as a URL, without
+//!    what a trimming reader drops at its start, its `scheme:` and `//host`
+//!    removed (with no scheme, a leading `//host`), its rest as it is and
+//!    as an absolute path (`file:p/state` is `/p/state`), whole and up to
+//!    its first `?` or `#`. So ` file:p/state/x`, `file:p/state `,
+//!    `"/p/a=b/../state"`, `file:///p/a,b/../state?q` and `//h/p/state` are
+//!    refused from any working directory.
+//!
+//!    **Words:** a string that is refused is also refused in every longer
+//!    string in which it stands as a word, because each word is also read
+//!    as a string of its own, by every rule. A word is what lies between
+//!    two delimiters, or a delimiter and an end, in the string as it is
+//!    given, before any reading decodes it. Both kinds are read: with every
+//!    Unicode whitespace character a delimiter (`char::is_whitespace`), and
+//!    with only space, tab, LF, VT, FF and CR (C's `isspace`), so U+00A0,
+//!    U+0085 and the other Unicode spaces stay inside a word of that kind.
+//!    So in `rm -r /p/a=b/../state`, with a space or a tab between its
+//!    words, the path is read whole.
+//!
+//!    **Walk:** each of those forms is also resolved one step at a time as
+//!    one path, split on `/` alone, and refused when at a step its last
+//!    components are a protected directory's as one of three readers reads
+//!    them: an absolute path from any `/`; a path from the working
+//!    directory that starts at the string's start, or inside a component
+//!    right after a character a path may start after; and a path from the
+//!    home after a `~` that stands alone at such a start. A name goes on
+//!    after a letter, a digit, a combining mark, the joiners U+200C and
+//!    U+200D (Persian and Bengali write them inside words), `.`, `-`, `_`,
+//!    `~`, `@` and `\`, so `/p/state-old`, `/p/state@x` and `/p/statement`
+//!    are siblings of `/p/state`; a path may start after any other
+//!    character (U+200B and the other format characters among them), and
+//!    after `@` (`-d @state`). What a `..` takes off may hold anything,
+//!    so no reader's delimiters matter: `--path=/p/a,b/../state`,
+//!    `src=/p/a,b/../state;dst=x/..` and `rm<U+001C>/p/n/../state` are
+//!    refused from any working directory, and `--path=../a,b/../state` from
+//!    `/p/x`. A match is made at a step, so text after the path cannot undo
+//!    it: `state/../notes` is refused from `/p`, as `/p/state/../notes` is.
+//!    Inside a protected directory every relative reading is refused: a
+//!    reader of the working directory, or of a home inside one, that stands
+//!    at or under it at a step. With the home inside one, the home itself
+//!    is protected, so a `~` at the string's start or at such a start,
+//!    before a character a name does not go on after, is refused (`ls ~&`
+//!    lists the home). Each component is pushed and popped once, with its
+//!    name kept by where it ends; a push copies no set of depths, and a
+//!    `..` merges the smaller set into the larger. The work is linear, as
+//!    rule 7 says, and nothing is refused for its size.
+//!
+//!    A new file with a name that is not protected, written into a
+//!    protected directory by a spelling no modelled reader reads, is a
+//!    documented residual (callgate never reads it), as are relocations at
+//!    run time (#313). Rule 5 reads the words these two splittings give; a
+//!    word that only another splitting gives is not read as a word
+//!    (Python's `split()`, JavaScript's `\s` and a shell each split at a
+//!    slightly different set), though the walk reads a path in it all the
+//!    same. The walk does not read a path glued to letters that can
+//!    continue a name (`-I../state`), a list joined by a character of its
+//!    lists, a shell's escapes, joined quotes, globs or expansions, nor a
+//!    path read from a base other than `/`, the working directory and the
+//!    home; URL readings (an empty segment for `..` to take off, `%2e`
+//!    dots, a scheme's rest read as absolute) stay with the tokens above.
+//!
+//! 6. **NUL, `?` and `#`:** each reading is also read up to its first NUL,
+//!    as a C reader reads it, and, for rule 5, up to its first `?` or `#`,
+//!    as a URL reader reads it.
+//!
+//! 7. **Bounds:** the work is linear, at most [`MAX_READINGS`] readings of
+//!    each string and of each of its words, so there is no work budget and
+//!    no refusal for size. A
+//!    call whose strings and keys hold over [`OFFLOAD_BYTES`] is checked
+//!    through the host's [`Offload`](crate::Offload), on a thread that may
+//!    block, so it cannot stall the async gate.
+//!
+//! False positives are accepted (ruling (a) on #309): text that merely
+//! mentions a protected name, such as a note saying "edit callgate.toml",
+//! is refused too.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::is_combining_mark;
+
+/// What a reading is cut into tokens on for rule 5, beside whitespace: the
+/// quotes, brackets and separators of JSON, URLs and shell strings.
+const DIR_SEPARATORS: &[char] = &[
+    '"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>', ',', ';', '=', '|', ':', '?', '#',
+];
+
+/// What a reader that strips quotes and brackets cuts a string at (rule
+/// 4): JSON, shell and URL quoting, but none of the punctuation a path
+/// component may hold.
+const QUOTES: &[char] = &['"', '\'', '`', '{', '}', '[', ']', '(', ')', '<', '>'];
+
+/// The delimiters of the second kind of word (rule 5): space, tab, LF, VT,
+/// FF and CR (C's `isspace`).
+const ASCII_WHITESPACE: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+
+/// Rounds of each decoder (rule 1).
+const DECODE_ROUNDS: usize = 3;
+
+/// Most readings of one string (rule 1): 16 from the string as it is, and
+/// 16 from it with tab, CR and LF dropped, as URL readers drop them.
+pub const MAX_READINGS: usize = 32;
+
+/// The size, in bytes of strings and keys, above which a call is checked
+/// on a thread that may block (rule 7): 1 MiB.
+pub const OFFLOAD_BYTES: usize = 1 << 20;
+
+/// What a reading may not hold anywhere (rule 4).
+const LINKS: [&str; 5] = ["/proc/", "/dev/fd", "/dev/std", "/dev/tcp", "/dev/udp"];
+
+/// The paths no call may name, and how a string is read as one.
+#[derive(Debug, Clone, Default)]
+pub struct ProtectedPaths {
+    /// As the host gave them, for listing.
+    given: BTreeSet<String>,
+    /// Each protected file's name, as a skeleton (rule 3); none empty.
+    skeletons: BTreeSet<String>,
+    /// The protected directories, folded and lexical (rule 5).
+    dirs: BTreeSet<String>,
+    /// Where a relative string is read from, folded.
+    cwd: String,
+    /// Every working directory callgate knows, folded: whether one is `/`
+    /// (rule 4).
+    work_dirs: BTreeSet<String>,
+    home: Option<String>,
+    /// The last component of each protected directory, when neither `cwd`
+    /// nor `home` lies in one (nor is one `/`): then text resolves into a
+    /// protected directory only if it holds that directory's last
+    /// component, or a `%` that decodes into it (rule 5). `None` when one
+    /// does, so every text is read.
+    dir_names: Option<BTreeSet<String>>,
+    /// What rule 5's walk reads of `cwd`, `home` and `dirs`, split once.
+    walk: Walk,
+}
+
+// Every string of a call's arguments, which the model wrote, is read as a
+// path (#297).
+impl callgate_proto::UntrustedParser for ProtectedPaths {}
+
+impl ProtectedPaths {
+    /// `files` and `dirs` (absolute; give each both as configured and
+    /// canonical), with relative strings read against `cwd`, which is also
+    /// a working directory, and `~` as `home`.
+    pub fn new(
+        files: impl IntoIterator<Item = String>,
+        dirs: impl IntoIterator<Item = String>,
+        cwd: String,
+        home: Option<String>,
+    ) -> ProtectedPaths {
+        let files: Vec<String> = files.into_iter().collect();
+        let dirs: Vec<String> = dirs.into_iter().collect();
+        let given = files.iter().chain(&dirs).cloned().collect();
+        let skeletons = files
+            .iter()
+            .filter_map(|file| file.rsplit(['/', '\\']).next())
+            .map(skeleton)
+            .filter(|name| !name.is_empty())
+            .collect();
+        let cwd = lexical(&fold(&cwd));
+        let dirs: BTreeSet<String> = dirs.iter().map(|dir| lexical(&fold(dir))).collect();
+        let home = home.map(|home| lexical(&fold(&home)));
+        let inside = |path: &str| dirs.iter().any(|dir| path == dir || under(path, dir));
+        let dir_names = (!inside(&cwd) && !home.as_deref().is_some_and(inside)).then(|| {
+            dirs.iter()
+                .filter_map(|dir| dir.rsplit('/').next())
+                .map(str::to_owned)
+                .collect()
+        });
+        let walk = Walk::new(&cwd, home.as_deref(), &dirs);
+        ProtectedPaths {
+            given,
+            skeletons,
+            dirs,
+            work_dirs: BTreeSet::from([cwd.clone()]),
+            cwd,
+            home,
+            dir_names,
+            walk,
+        }
+    }
+
+    /// Whether `text` cannot resolve into a protected directory, by
+    /// [`Self::dir_names`]: it holds no protected directory's last
+    /// component and no `%`.
+    fn names_no_dir(&self, text: &str) -> bool {
+        self.dir_names.as_ref().is_some_and(|names| {
+            !text.contains('%') && !names.iter().any(|name| text.contains(name.as_str()))
+        })
+    }
+
+    /// The same, with `dirs` also working directories callgate knows (such
+    /// as the working directory's canonical form).
+    pub fn working_in(mut self, dirs: impl IntoIterator<Item = String>) -> ProtectedPaths {
+        self.work_dirs
+            .extend(dirs.into_iter().map(|dir| lexical(&fold(&dir))));
+        self
+    }
+
+    /// Whether no path is protected.
+    pub fn is_empty(&self) -> bool {
+        self.skeletons.is_empty() && self.dirs.is_empty()
+    }
+
+    /// The protected files and directories as given, sorted.
+    pub fn listed(&self) -> Vec<&str> {
+        self.given.iter().map(String::as_str).collect()
+    }
+
+    /// The skeletons of the protected files' names (rule 3), sorted.
+    pub fn name_skeletons(&self) -> Vec<&str> {
+        self.skeletons.iter().map(String::as_str).collect()
+    }
+
+    /// The first string in `args`, a key or a value at any depth, that
+    /// names a protected path, as it is written there.
+    pub fn named_in<'a>(&self, args: &'a Value) -> Option<&'a str> {
+        if self.is_empty() {
+            return None;
+        }
+        // Iterative, so arguments of any depth cannot exhaust the stack.
+        let mut pending = vec![args];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::String(text) if self.names(text) => return Some(text),
+                Value::Array(items) => pending.extend(items),
+                Value::Object(map) => {
+                    for (key, item) in map {
+                        if self.names(key) {
+                            return Some(key);
+                        }
+                        pending.push(item);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Whether any reading of `text` (module docs) names a protected path:
+    /// `text` read as one string, or a word of it read as a string of its
+    /// own (rule 5, `words`).
+    pub fn names(&self, text: &str) -> bool {
+        if self.is_empty() || text.is_empty() {
+            return false;
+        }
+        self.names_as_one(text) || words(text).any(|word| self.names_as_one(word))
+    }
+
+    /// Whether any reading of `text`, read as one string, names a protected
+    /// path (rules 1 to 6).
+    fn names_as_one(&self, text: &str) -> bool {
+        // Without these, `text` is its only reading.
+        if !text.contains(['%', '\\', '\t', '\n', '\r']) {
+            return self.reading_names(text);
+        }
+        readings(text)
+            .iter()
+            .any(|reading| self.reading_names(reading))
+    }
+
+    /// Whether one reading names a protected path (rules 3 to 6).
+    fn reading_names(&self, reading: &str) -> bool {
+        // A C reader stops at the first NUL (rule 6); without one, the cut
+        // is the reading itself.
+        let cut = reading.split('\0').next().unwrap_or("");
+        let forms: &[&str] = if cut.len() == reading.len() {
+            &[cut]
+        } else {
+            &[reading, cut]
+        };
+        forms.iter().any(|&form| {
+            let removed = without_controls_cow(form);
+            let folded = fold_cow(&removed);
+            self.links(&folded) || self.contains_a_name(form) || self.reaches_any_dir(form, &folded)
+        })
+    }
+
+    /// Rule 3: the reading's skeleton holds a protected name's.
+    fn contains_a_name(&self, reading: &str) -> bool {
+        let skeleton = skeleton(reading);
+        self.skeletons
+            .iter()
+            .any(|name| skeleton.contains(name.as_str()))
+    }
+
+    /// Rule 4: the folded reading holds a `/proc` or `/dev` link anywhere,
+    /// as it is or with repeated `/` and `/./` collapsed (as the kernel
+    /// reads them), or resolves to one as a path ([`Self::resolves_to_link`]).
+    /// Each is also read with `\` as `/`, as a WHATWG URL reader reads a
+    /// `file:` URL (`file:///proc\self\environ` is `/proc/self/environ`),
+    /// and as rule 5 reads directories.
+    fn links(&self, folded: &str) -> bool {
+        let slashed = folded.contains('\\').then(|| folded.replace('\\', "/"));
+        std::iter::once(folded)
+            .chain(slashed.as_deref())
+            .any(|text| {
+                // Collapsing changes only text with `//` or `/./`.
+                holds_link(text)
+                    || ((text.contains("//") || text.contains("/./"))
+                        && holds_link(&collapsed(text)))
+                    || self.resolves_to_link(text)
+            })
+    }
+
+    /// Rule 4: `text` whole, or a token of it as quote-stripping, JSON and
+    /// shell readers cut it, resolves lexically to a path that starts with
+    /// a `/proc` or `/dev` link: `..` resolved (`"/dev/shm/../fd/1"`), a
+    /// URL's path read as absolute, as a WHATWG reader reads it
+    /// (`file:proc/self/environ`, `file:///dev/x/../fd/3`), and a relative
+    /// path read from each working directory (`proc/self/environ` from `/`,
+    /// but not `dev/fd/3` from `/p`). Only text that holds `proc` or `dev`,
+    /// or is read from a working directory that does, can.
+    fn resolves_to_link(&self, text: &str) -> bool {
+        let mentions = |text: &str| text.contains("proc") || text.contains("dev");
+        if !mentions(text) && !self.work_dirs.iter().any(|dir| mentions(dir)) {
+            return false;
+        }
+        // Cut at every whitespace character and at rule 5's separators, but
+        // not at `:`, so a URL keeps its scheme; and at quotes and brackets
+        // only, as a reader that strips them cuts, keeping `=` or `,` inside
+        // a path (`'/dev/=/../fd`).
+        let separator = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
+        let mut distinct = BTreeSet::new();
+        let tokens = text
+            .split(move |c: char| c.is_whitespace() || separator(c))
+            .chain(text.split(separator))
+            .chain(text.split(QUOTES))
+            .filter(move |token| !token.is_empty() && distinct.insert(*token));
+        std::iter::once(text).chain(tokens).any(|form| {
+            let mut paths = Vec::new();
+            if let Some(rest) = without_scheme(form) {
+                paths.push(if rest.starts_with('/') {
+                    rest.to_owned()
+                } else {
+                    format!("/{rest}")
+                });
+            }
+            if form.starts_with('/') {
+                paths.push(form.to_owned());
+            } else {
+                paths.extend(self.work_dirs.iter().map(|dir| format!("{dir}/{form}")));
+            }
+            paths.iter().any(|path| {
+                starts_with_link(&lexical(path))
+                    || starts_with_link(&lexical(&url_lexical(path)))
+                    || passes_a_link(path)
+            })
+        })
+    }
+
+    /// Rule 5 over the forms of `form` readers may see: controls removed,
+    /// or kept as the characters they are (removing them could make `.`
+    /// `\x01` `.` a `..` no reader sees), so one at either end of the
+    /// reading or of a token is taken off as a trimming reader takes it
+    /// off, and one inside stays part of its component; NFKC-folded, or
+    /// only lower-cased (NFKC makes fullwidth dots a `..`); and with `\`
+    /// read as `/` (WHATWG URLs). `folded` is `form` without controls,
+    /// NFKC-folded, as `names` made it.
+    fn reaches_any_dir(&self, form: &str, folded: &str) -> bool {
+        if self.dirs.is_empty() {
+            return false;
+        }
+        // Each form once, and no copy of one a step leaves as it is.
+        let mut seen: Vec<Cow<'_, str>> = Vec::new();
+        let removed = without_controls_cow(form);
+        let lowered_removed = lower_cow(&removed);
+        let lowered_kept = lower_cow(form);
+        let folded_kept = fold_cow(form);
+        for case in [
+            Cow::Borrowed(folded),
+            lowered_removed,
+            folded_kept,
+            lowered_kept,
+        ] {
+            let slashed = case
+                .contains('\\')
+                .then(|| Cow::Owned(case.replace('\\', "/")));
+            for variant in std::iter::once(case).chain(slashed) {
+                if !seen.contains(&variant) {
+                    if self.reaches_a_dir(&variant) {
+                        return true;
+                    }
+                    seen.push(variant);
+                }
+            }
+        }
+        false
+    }
+
+    /// Rule 5: the folded reading holds a protected directory's absolute
+    /// path anywhere (in a URL, JSON or a shell string), or the reading or a
+    /// token of it, read as each modelled reader reads it
+    /// ([`Self::source_reaches_a_dir`]), resolves lexically to a protected
+    /// directory or under one.
+    fn reaches_a_dir(&self, folded: &str) -> bool {
+        if self.dirs.is_empty() {
+            return false;
+        }
+        if self.holds_a_dir(folded) {
+            return true;
+        }
+        if self.names_no_dir(folded) {
+            return false;
+        }
+        if self.walk_reaches_a_dir(folded) {
+            return true;
+        }
+        // The reading whole and each token of it, as URL, quote-stripping,
+        // JSON and shell readers cut it: at spaces (a control character
+        // that is also a space stays in its token, to be trimmed at its
+        // ends, as when it is no separator) and separators; at
+        // separators only (a JSON string may start with a space a reader
+        // keeps); both again but not at `:`, so a URL keeps its scheme; and
+        // at quotes and brackets only, as rule 4 cuts, so `=`, `,`, `;`,
+        // `|`, `:`, `?` and `#` stay inside a quoted path; and at each quote
+        // mark alone, as a JSON or shell reader takes a string out, so
+        // brackets and the other quote marks stay inside it. A cut that can
+        // give nothing new is skipped: not at `:` when there is no `:`, at
+        // quotes and brackets only when no other separator is there, at one
+        // quote mark when no other quote or bracket is there. Each distinct
+        // source once: a long string of one repeated token costs one check.
+        // One `char` at a time: a search for one `char` is a byte search.
+        let holds_any = |chars: &[char]| chars.iter().any(|&c| folded.contains(c));
+        let colon = folded.contains(':');
+        let inner = holds_any(&[',', ';', '=', '|', ':', '?', '#']);
+        let alone = |mark: char| {
+            folded.contains(mark) && QUOTES.iter().any(|&c| c != mark && folded.contains(c))
+        };
+        let [double, single, back] = ['"', '\'', '`'].map(alone);
+        let no_colon = |c: char| c != ':' && DIR_SEPARATORS.contains(&c);
+        let space = |c: char| c.is_whitespace() && !c.is_control();
+        let mut distinct = BTreeSet::new();
+        std::iter::once(folded)
+            .chain(folded.split(move |c: char| space(c) || DIR_SEPARATORS.contains(&c)))
+            .chain(folded.split(|c: char| DIR_SEPARATORS.contains(&c)))
+            .chain(
+                colon
+                    .then(|| folded.split(move |c: char| space(c) || no_colon(c)))
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(colon.then(|| folded.split(no_colon)).into_iter().flatten())
+            .chain(inner.then(|| folded.split(QUOTES)).into_iter().flatten())
+            .chain(double.then(|| folded.split('"')).into_iter().flatten())
+            .chain(single.then(|| folded.split('\'')).into_iter().flatten())
+            .chain(back.then(|| folded.split('`')).into_iter().flatten())
+            .filter(move |source| !source.is_empty() && distinct.insert(*source))
+            .any(|source| self.source_reaches_a_dir(source))
+    }
+
+    /// Rule 5: the folded reading holds a protected directory's absolute
+    /// path anywhere, at its end or before a character that ends a path in
+    /// a URL, JSON or a shell string.
+    fn holds_a_dir(&self, folded: &str) -> bool {
+        self.dirs.iter().any(|dir| {
+            dir != "/"
+                && folded.match_indices(dir.as_str()).any(|(at, _)| {
+                    matches!(
+                        folded[at + dir.len()..].chars().next(),
+                        None | Some(
+                            '/' | '"' | '\'' | '`' | '#' | '?' | ' ' | ',' | ';' | ']' | '}'
+                        )
+                    )
+                })
+        })
+    }
+
+    /// Rule 5's walk: `form` split on `/` alone and resolved one step at a
+    /// time as one path, refused when at a step its last components are a
+    /// protected directory's as one of three readers reads them: an
+    /// absolute path from any `/`; a path from the working directory that
+    /// starts at the string's start, or inside a component right after a
+    /// character a path may start after ([`a_path_starts_after`]); and a
+    /// path from the home after a `~` that stands alone at such a start.
+    /// Each component keeps the depths at which it is some reader's first
+    /// own component; a `..` hands the depths of what it takes off to what
+    /// takes its place, and lowers by one those of the readers that wait for
+    /// their next component, which take a component off the working
+    /// directory or the home instead. Inside a protected directory, a
+    /// reader that stands at or under it at a step is refused. A match is
+    /// made at a step, so text after the path cannot undo it. Each component
+    /// is pushed and popped once, with its name kept by where it ends; a
+    /// push copies no set of depths, and a `..` merges the smaller set into
+    /// the larger, a key moving past others only as far as components were
+    /// written for them. So the work is linear, as rule 7 says, and nothing
+    /// is refused for its size.
+    fn walk_reaches_a_dir(&self, form: &str) -> bool {
+        let walk = &self.walk;
+        let k = walk.cwd;
+        let mut stack = Stack::new(form);
+        // A relative string's reader of the working directory waits for its
+        // first component.
+        if !form.starts_with('/') {
+            stack.waits_from_cwd(k + 1);
+        }
+        let mut at = 0;
+        for (index, part) in form.split('/').enumerate() {
+            let part_at = at;
+            at += part.len() + 1;
+            // An absolute reader starts at each `/`.
+            if index > 0 {
+                stack.one = true;
+            }
+            match part {
+                "" => {}
+                "." => {
+                    if walk.inside(&stack) {
+                        return true;
+                    }
+                }
+                ".." => {
+                    stack.pop(k);
+                    if walk.inside(&stack) {
+                        return true;
+                    }
+                }
+                name => {
+                    let starts = Starts::of(name, index == 0, walk.home);
+                    // With the home inside a protected directory, the home
+                    // itself is protected.
+                    if starts.home_itself && walk.home_inside.is_some() {
+                        return true;
+                    }
+                    stack.push(part_at, part_at + part.len(), starts.tail);
+                    let inside = walk.inside_at(&stack, stack.steps.len() - 1);
+                    if starts.dot_dot {
+                        stack.waits_from_cwd(k.max(1));
+                    }
+                    if starts.dot {
+                        stack.waits_from_cwd(k + 1);
+                    }
+                    if let (true, Some(h)) = (starts.home, walk.home) {
+                        stack.waits_from_home(h + 1);
+                    }
+                    if inside || walk.inside(&stack) || self.walk_matches(&stack, name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the last components of `stack` are a protected directory's
+    /// for a reader of the working directory or of the home (rule 5's walk).
+    /// `top` is the name of the component on top, just pushed: a match ends
+    /// with it, so one that neither begins like a protected directory's
+    /// last component nor has a start inside it ends none.
+    fn walk_matches(&self, stack: &Stack<'_>, top: &str) -> bool {
+        let walk = &self.walk;
+        let tail = stack.steps.last().is_some_and(|step| step.tail);
+        if !tail
+            && !top
+                .bytes()
+                .next()
+                .is_some_and(|byte| walk.last_begins[usize::from(byte)])
+        {
+            return false;
+        }
+        walk.dirs.iter().any(|dir| {
+            dir.matched(stack, top, dir.from_cwd, Stack::cwd_has, Some(walk.cwd + 1))
+                || dir
+                    .from_home
+                    .is_some_and(|shared| dir.matched(stack, top, shared, Stack::home_has, None))
+        })
+    }
+
+    /// Rule 5 for one source, the reading or a token of it, read as each
+    /// modelled reader reads it: as it is; with what a trimming reader
+    /// drops at either end taken off ([`trimmed_off`]); and that without
+    /// the quotes around it. Each is read whole and up to its first `?` or
+    /// `#`, as a URL reader stops there; and, with what a trimming reader
+    /// drops at its start taken off, as a URL: its scheme and host removed,
+    /// its rest as it is and as an absolute path (WHATWG reads
+    /// `file:p/state` as `/p/state`), whole and up to its first `?` or `#`.
+    fn source_reaches_a_dir(&self, source: &str) -> bool {
+        if self.names_no_dir(source) {
+            return false;
+        }
+        let trimmed = source.trim_matches(trimmed_off);
+        let unquoted = trimmed.trim_matches(['"', '\'', '`']);
+        let quoted = unquoted.len() != trimmed.len();
+        // As it is and trimmed both ways ([`Self::resolves`]), and without
+        // its quotes.
+        self.resolves(source)
+            || (quoted && self.resolves(unquoted))
+            || [source, trimmed, unquoted].into_iter().any(|form| {
+                let cut = up_to_query(form);
+                cut.len() != form.len() && self.resolves(cut)
+            })
+            // `source` and `trimmed` start the same once trimmed.
+            || self.rest_reaches_a_dir(source)
+            || (quoted && self.rest_reaches_a_dir(unquoted))
+    }
+
+    /// Rule 5 for a URL: `form` without what a trimming reader drops at
+    /// its start, its scheme and host removed, or with no scheme its
+    /// leading `//host` (a URL reader reads it against a base URL), its
+    /// rest read as it is and as an absolute path, whole and up to its
+    /// first `?` or `#`. Only text with a `:` has a scheme.
+    fn rest_reaches_a_dir(&self, form: &str) -> bool {
+        let start = form.trim_start_matches(trimmed_off);
+        if !start.contains(':') && !start.starts_with("//") {
+            return false;
+        }
+        let rest =
+            without_scheme(start).or_else(|| start.starts_with("//").then(|| without_host(start)));
+        rest.is_some_and(|rest| {
+            let cut = up_to_query(rest);
+            let rests: &[&str] = if cut.len() == rest.len() {
+                &[rest]
+            } else {
+                &[rest, cut]
+            };
+            rests.iter().any(|rest| {
+                self.resolves(rest)
+                    || (!rest.starts_with('/') && self.resolves(&format!("/{rest}")))
+            })
+        })
+    }
+
+    /// Whether `form`, as it is, with what a trimming reader drops at
+    /// either end taken off, or with only what a WHATWG URL reader drops
+    /// there taken off (C0 controls and U+0020), resolves to a protected
+    /// directory or under one ([`Self::resolves_as_written`]).
+    fn resolves(&self, form: &str) -> bool {
+        if self.names_no_dir(form) {
+            return false;
+        }
+        let trimmed = form.trim_matches(trimmed_off);
+        let url_trimmed = form.trim_matches(|c: char| c <= ' ');
+        self.resolves_as_written(form)
+            || (trimmed.len() != form.len() && self.resolves_as_written(trimmed))
+            || (url_trimmed.len() != form.len()
+                && url_trimmed.len() != trimmed.len()
+                && self.resolves_as_written(url_trimmed))
+    }
+
+    /// Whether `form`, from each place it may start ([`Self::starts`]),
+    /// resolves lexically to a protected directory or under one: as the
+    /// kernel resolves it, and as a URL reader does before it decodes. The
+    /// two differ only for text with a `%`, or with `..` after an empty
+    /// segment, so the second is read only then.
+    fn resolves_as_written(&self, form: &str) -> bool {
+        let inside = |path: &str| self.dirs.iter().any(|dir| path == dir || under(path, dir));
+        self.starts(form).into_iter().any(|start| {
+            inside(&lexical(&start))
+                || ((start.contains('%') || (start.contains("//") && start.contains("..")))
+                    && inside(&lexical(&url_lexical(&start))))
+        })
+    }
+
+    /// Where `form` may start: absolute as it is; under the working
+    /// directory; and with a leading `~` as the home too.
+    fn starts(&self, form: &str) -> Vec<String> {
+        let mut starts = Vec::new();
+        if form.starts_with('/') {
+            starts.push(form.to_owned());
+        } else {
+            starts.push(format!("{}/{form}", self.cwd));
+        }
+        if let Some(home) = &self.home
+            && let Some(rest) = form.strip_prefix('~')
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            starts.push(format!("{home}{rest}"));
+        }
+        starts
+    }
+}
+
+/// Whether the strings and keys of `args`, at any depth, hold more than
+/// `limit` bytes in all (rule 7). Numbers, booleans and nulls are not
+/// counted: the check reads only text. It stops counting past `limit`.
+pub fn text_over(args: &Value, limit: usize) -> bool {
+    let mut total = 0usize;
+    // Iterative, as `named_in` is.
+    let mut pending = vec![args];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) => total = total.saturating_add(text.len()),
+            Value::Array(items) => pending.extend(items),
+            Value::Object(map) => {
+                for (key, item) in map {
+                    total = total.saturating_add(key.len());
+                    pending.push(item);
+                }
+            }
+            _ => {}
+        }
+        if total > limit {
+            return true;
+        }
+    }
+    false
+}
+
+/// The words of `text` (rule 5), each distinct one once and none the whole
+/// of `text`: what lies between two delimiters, or between a delimiter and
+/// an end, in `text` as it is given, before any reading decodes it. Both
+/// kinds of word: with every Unicode whitespace character a delimiter
+/// (`char::is_whitespace`), and with only the six [`ASCII_WHITESPACE`]
+/// (C's `isspace`), so U+00A0, U+0085 and the other Unicode spaces stay
+/// inside a word of the second kind. Without
+/// whitespace, `text` is its only word; without whitespace outside the
+/// six, the second kind gives the words of the first.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let delimited = text.contains(char::is_whitespace);
+    let unicode =
+        delimited && text.contains(|c: char| c.is_whitespace() && !ASCII_WHITESPACE.contains(&c));
+    let mut seen = BTreeSet::from([text]);
+    delimited
+        .then(|| text.split(char::is_whitespace))
+        .into_iter()
+        .flatten()
+        .chain(
+            unicode
+                .then(|| text.split(ASCII_WHITESPACE))
+                .into_iter()
+                .flatten(),
+        )
+        .filter(move |word| !word.is_empty() && seen.insert(*word))
+}
+
+/// `text` and its decoded forms (rule 1): lossy percent-decoding and
+/// lexical JSON-unescaping, up to [`DECODE_ROUNDS`] rounds each, each
+/// applied to every reading so far, at most [`MAX_READINGS`] in all.
+pub fn readings(text: &str) -> Vec<String> {
+    // (reading, percent rounds used, JSON rounds used). URL readers drop
+    // tab, CR and LF before they decode, so that is a start too.
+    let mut out: Vec<(String, usize, usize)> = vec![(text.to_owned(), 0, 0)];
+    let dropped: String = text
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    if dropped != text {
+        out.push((dropped, 0, 0));
+    }
+    let mut at = 0;
+    while at < out.len() && out.len() < MAX_READINGS {
+        let (reading, percent, json) = out[at].clone();
+        at += 1;
+        let mut push = |next: String, percent: usize, json: usize| {
+            if out.len() < MAX_READINGS && !out.iter().any(|(seen, _, _)| *seen == next) {
+                out.push((next, percent, json));
+            }
+        };
+        if percent < DECODE_ROUNDS && reading.contains('%') {
+            push(percent_decoded(&reading), percent + 1, json);
+        }
+        if json < DECODE_ROUNDS && reading.contains('\\') {
+            push(json_unescaped(&reading), percent, json + 1);
+        }
+    }
+    out.into_iter().map(|(reading, _, _)| reading).collect()
+}
+
+/// The skeleton of `text` (rule 2): NFKC, lower-cased, only `[a-z0-9]`.
+pub fn skeleton(text: &str) -> String {
+    // NFKC leaves ASCII as it is.
+    if text.is_ascii() {
+        return text
+            .bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .map(|byte| char::from(byte.to_ascii_lowercase()))
+            .collect();
+    }
+    text.nfkc()
+        .flat_map(char::to_lowercase)
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+/// `text` NFKC-normalized and lower-cased.
+fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.nfkc().collect::<String>().to_lowercase()
+}
+
+/// [`without_controls`], with no copy when `text` holds none.
+fn without_controls_cow(text: &str) -> Cow<'_, str> {
+    if text.contains(|c: char| c.is_control() || c == '\u{feff}') {
+        Cow::Owned(without_controls(text))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// [`fold`], with no copy when it leaves `text` as it is (ASCII with no
+/// capital letter).
+fn fold_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(fold(text))
+    }
+}
+
+/// `text` lower-cased, with no copy when that leaves it as it is (ASCII
+/// with no capital letter).
+fn lower_cow(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.to_lowercase())
+    }
+}
+
+/// `text` without control characters (C0, C1, DEL) or U+FEFF, which
+/// readers drop or trim.
+fn without_controls(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && *c != '\u{feff}')
+        .collect()
+}
+
+/// Whether `text` holds a `/proc` or `/dev` link anywhere (rule 4).
+fn holds_link(text: &str) -> bool {
+    LINKS.iter().any(|link| text.contains(link))
+}
+
+/// Whether the absolute path `path`, normalized lexically one step at a
+/// time, starts with a `/proc` or `/dev` link at some step (rule 4). It is
+/// split on `/`, with empty and `.` components dropped and each `..`
+/// taking off the component before it; a step at which a component
+/// follows `proc` at the root, or `fd`, `std…`, `tcp` or `udp` follows
+/// `dev` there, reaches one. The kernel follows such a link as soon as it
+/// reaches it, so a later `..` does not undo it: `/dev/x/../fd/..` passes
+/// `/dev/fd` on its way to `/dev`. Each step checks only the component it
+/// adds, so the walk is linear.
+fn passes_a_link(path: &str) -> bool {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => {
+                let linked = match parts.as_slice() {
+                    ["proc"] => true,
+                    ["dev"] => ["fd", "std", "tcp", "udp"]
+                        .iter()
+                        .any(|link| name.starts_with(link)),
+                    _ => false,
+                };
+                if linked {
+                    return true;
+                }
+                parts.push(name);
+            }
+        }
+    }
+    false
+}
+
+/// Whether the absolute path `path` starts with a `/proc` or `/dev` link
+/// (rule 4).
+fn starts_with_link(path: &str) -> bool {
+    LINKS.iter().any(|link| path.starts_with(link))
+}
+
+/// `text` with each run of `/` one `/`, and each `/./` one `/`.
+fn collapsed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '/' && out.ends_with('/') {
+            continue;
+        }
+        out.push(c);
+        if out.ends_with("/./") {
+            out.truncate(out.len() - 2);
+        }
+    }
+    out
+}
+
+/// `text` up to its first `?` or `#`, as a URL reader reads its path.
+fn up_to_query(text: &str) -> &str {
+    // Two searches for one `char` each: each is a byte search.
+    match (text.find('?'), text.find('#')) {
+        (Some(a), Some(b)) => &text[..a.min(b)],
+        (Some(at), None) | (None, Some(at)) => &text[..at],
+        (None, None) => text,
+    }
+}
+
+/// What a trimming reader drops at either end of a string (rule 5): Unicode
+/// spaces (JavaScript's `trim()`, Python's `strip()`), controls (a WHATWG URL
+/// reader drops C0 controls and spaces) and U+FEFF.
+fn trimmed_off(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || c == '\u{feff}'
+}
+
+/// `text` without a leading URL scheme (`file:`, `e:`) and, after it, a
+/// `//host` authority (`//localhost`, or empty).
+fn without_scheme(text: &str) -> Option<&str> {
+    let colon = text.find(':')?;
+    let scheme = &text[..colon];
+    let mut letters = scheme.chars();
+    let first = letters.next()?;
+    if !first.is_ascii_alphabetic()
+        || !letters.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(without_host(&text[colon + 1..]))
+}
+
+/// `rest` without a leading `//host` authority (`//localhost`, or empty).
+fn without_host(rest: &str) -> &str {
+    match rest.strip_prefix("//") {
+        Some(authority) => authority.find('/').map_or("", |at| &authority[at..]),
+        None => rest,
+    }
+}
+
+/// Whether `path` lies under the directory `dir` (both absolute, normal).
+fn under(path: &str, dir: &str) -> bool {
+    dir == "/"
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether a name goes on after `c` (rule 5's walk): a letter, a digit, a
+/// combining mark (a mark is part of a letter in many scripts), one of the
+/// joiners U+200C and U+200D (Persian and Bengali write them inside words),
+/// or one of `.`, `-`, `_`, `~`, `@` and `\`. Any other character ends a
+/// name, so `/p/state-old` and `/p/state@x` are siblings of `/p/state`, and
+/// `/p/state+x` and `“state”` hold it.
+fn name_goes_on(c: char) -> bool {
+    c.is_alphanumeric()
+        || is_combining_mark(c)
+        || matches!(
+            c,
+            '\u{200c}' | '\u{200d}' | '.' | '-' | '_' | '~' | '@' | '\\'
+        )
+}
+
+/// Whether a path may start right after `c` inside a component (rule 5's
+/// walk): after any character a name does not go on after, and after `@`,
+/// as a common client reads `@state` as the file `state`. `\` is read as a
+/// separator in the form that has `/` in its place, and starts nothing.
+fn a_path_starts_after(c: char) -> bool {
+    c == '@' || !name_goes_on(c)
+}
+
+/// Whether the component `name` holds the protected component `last` as a
+/// path's last: it starts with it, and the name does not go on after it.
+fn ends_as(name: &str, last: &str) -> bool {
+    name.strip_prefix(last)
+        .is_some_and(|rest| rest.chars().next().is_none_or(|c| !name_goes_on(c)))
+}
+
+/// Whether the component `name` ends in the protected component `first`
+/// right after a character a path may start after.
+fn tail_is(name: &str, first: &str) -> bool {
+    name.strip_suffix(first)
+        .is_some_and(|before| before.chars().next_back().is_some_and(a_path_starts_after))
+}
+
+/// Whether the component `name` holds the protected component `only` right
+/// after a character a path may start after, with nothing after it that a
+/// name goes on with. Every start is tried, so an occurrence that overlaps
+/// another is not missed.
+fn tail_holds(name: &str, only: &str) -> bool {
+    name.char_indices().any(|(at, c)| {
+        a_path_starts_after(c)
+            && name[at + c.len_utf8()..]
+                .strip_prefix(only)
+                .is_some_and(|rest| rest.chars().next().is_none_or(|c| !name_goes_on(c)))
+    })
+}
+
+/// What rule 5's walk reads of the working directory, the home and the
+/// protected directories, split once in [`ProtectedPaths::new`].
+#[derive(Debug, Clone, Default)]
+struct Walk {
+    /// The working directory's number of components.
+    cwd: usize,
+    /// The home's, when there is one.
+    home: Option<usize>,
+    /// Each protected directory, split.
+    dirs: Vec<WalkDir>,
+    /// The fewest components of a protected directory that the working
+    /// directory is or lies under, if any: a reader of the working directory
+    /// at a depth past that at a step stands at or under it.
+    cwd_inside: Option<usize>,
+    /// The same for the home.
+    home_inside: Option<usize>,
+    /// The first bytes of the protected directories' last components.
+    last_begins: Vec<bool>,
+}
+
+/// One protected directory as rule 5's walk reads it.
+#[derive(Debug, Clone)]
+struct WalkDir {
+    /// Its components (none for `/`).
+    parts: Vec<String>,
+    /// How many of its first components the working directory shares.
+    from_cwd: usize,
+    /// How many the home shares, when there is a home.
+    from_home: Option<usize>,
+}
+
+/// One component on rule 5's walk.
+#[derive(Debug)]
+struct Step {
+    /// Where its name starts in the form.
+    at: usize,
+    /// Where its name ends, so that reading the name costs the same however
+    /// long it is.
+    end: usize,
+    /// Whether a start inside it leaves a name: then it is also a first own
+    /// component at the depth after the working directory's, read from that
+    /// start.
+    tail: bool,
+    /// Whether it is the first own component of a reader at depth 1, as
+    /// nearly every component after a `/` is for an absolute reader: such a
+    /// reader stands at the root whatever its base, so it is kept here, not
+    /// in [`Keys`].
+    one: bool,
+    /// Its other depths for readers of the working directory, a range of
+    /// [`Stack::cwd`]'s keys.
+    cwd: (usize, usize),
+    /// Its depths for readers of the home, a range of [`Stack::home`]'s.
+    home: (usize, usize),
+}
+
+/// The depths of one family of readers on rule 5's walk (of the working
+/// directory, or of the home), as keys: a reader at depth `d` while the
+/// walk is `h` components high has the key `d - h`. A `..` takes a
+/// component off the walk and one off the base of every reader that waits,
+/// so it leaves their keys as they are; only a reader at depth 2 leaves,
+/// for depth 1. Each set is a range of [`Self::keys`], ascending, so the
+/// deepest reader is last; the waiting readers' set is the last range, from
+/// [`Self::waiting`] on. A component's set is the range the waiting readers
+/// had when it was pushed, so a push copies nothing, and a pop that merges
+/// two sets merges the smaller into the larger, in place.
+#[derive(Debug, Default)]
+struct Keys {
+    keys: Vec<isize>,
+    waiting: usize,
+}
+
+impl Keys {
+    /// The waiting readers' keys.
+    fn waiting(&self) -> &[isize] {
+        &self.keys[self.waiting..]
+    }
+
+    /// A reader with `key` waits, deeper than every other.
+    fn waits(&mut self, key: isize) {
+        debug_assert!(self.waiting().last().is_none_or(|&last| last < key));
+        self.keys.push(key);
+    }
+
+    /// The waiting readers become `set`'s, the set of the component just
+    /// pushed, and none waits.
+    fn pushed(&mut self) -> (usize, usize) {
+        let set = (self.waiting, self.keys.len());
+        self.waiting = self.keys.len();
+        set
+    }
+
+    /// A `..` at `height`: the readers that wait take a component off their
+    /// base, and the readers of `set` (the component taken off, if any) and
+    /// `extra` wait with them. Whether one reached depth 1.
+    fn popped(
+        &mut self,
+        set: Option<(usize, usize)>,
+        extra: Option<isize>,
+        height: isize,
+        spare: &mut Vec<isize>,
+    ) -> bool {
+        // Only a reader at depth 2 can reach depth 1, and it is the first.
+        // It leaves so that no key stands at depth 1 or less; left in, it
+        // would match no depth of 2 or more, and as the deepest it would
+        // pass only `/` itself, so no decision changes.
+        let reached = self.waiting().first().is_some_and(|&key| key + height <= 1);
+        if reached {
+            self.waiting += 1;
+        }
+        let (start, end) = set.unwrap_or((self.waiting, self.waiting));
+        let own = end - start;
+        let waiting = self.keys.len() - self.waiting;
+        spare.clear();
+        if own >= waiting {
+            // Into the component's set, which then waits: the waiting
+            // readers are copied out, and what lay after the set is let go.
+            spare.extend_from_slice(self.waiting());
+            self.keys.truncate(end);
+            self.waiting = start;
+        } else {
+            // Into the waiting readers' set: the component's set is copied
+            // out, and the range it held is let go.
+            spare.extend_from_slice(&self.keys[start..end]);
+        }
+        if let Some(extra) = extra
+            && let Err(at) = spare.binary_search(&extra)
+        {
+            spare.insert(at, extra);
+        }
+        self.merged(spare);
+        reached
+    }
+
+    /// `more` (ascending) merged into the waiting readers' keys, each key
+    /// once, from the deepest down: what moves is `more` and the waiting
+    /// keys above its first.
+    fn merged(&mut self, more: &[isize]) {
+        if more.is_empty() {
+            return;
+        }
+        let start = self.waiting;
+        let len = self.keys.len();
+        self.keys.resize(len + more.len(), 0);
+        let mut from = len;
+        let mut out = self.keys.len();
+        for &key in more.iter().rev() {
+            while from > start && self.keys[from - 1] > key {
+                from -= 1;
+                out -= 1;
+                self.keys[out] = self.keys[from];
+            }
+            if from > start && self.keys[from - 1] == key {
+                continue;
+            }
+            out -= 1;
+            self.keys[out] = key;
+        }
+        // Keys met twice left a gap between those that did not move and
+        // the merged ones.
+        let gap = out - from;
+        if gap > 0 {
+            self.keys.copy_within(out.., from);
+            self.keys.truncate(self.keys.len() - gap);
+        }
+    }
+}
+
+/// The components on rule 5's walk, the last on top, with the depths at
+/// which each is a first own component of a reader of the working
+/// directory (read whole) and of a reader of the home, and the depths of
+/// the readers that wait for the next component.
+#[derive(Debug)]
+struct Stack<'a> {
+    form: &'a str,
+    steps: Vec<Step>,
+    /// The walk's height with no component on it: one less for each `..`
+    /// with none to take off, as each reader still takes one off its base.
+    base: isize,
+    /// Whether a reader at depth 1 waits.
+    one: bool,
+    cwd: Keys,
+    home: Keys,
+    spare: Vec<isize>,
+}
+
+impl<'a> Stack<'a> {
+    fn new(form: &'a str) -> Stack<'a> {
+        Stack {
+            form,
+            // At most one component per `/` and one more: reserved once, so
+            // the stack is not copied as it grows.
+            steps: Vec::with_capacity(form.bytes().filter(|&byte| byte == b'/').count() + 1),
+            base: 0,
+            one: false,
+            cwd: Keys::default(),
+            home: Keys::default(),
+            spare: Vec::new(),
+        }
+    }
+
+    /// The walk's height with the first `i` components on it.
+    fn height(&self, i: usize) -> isize {
+        self.base + isize::try_from(i).unwrap_or(isize::MAX)
+    }
+
+    /// The key of `depth` at the walk's height now.
+    fn key(&self, depth: usize) -> isize {
+        isize::try_from(depth).unwrap_or(isize::MAX) - self.height(self.steps.len())
+    }
+
+    /// A reader of the working directory waits at `depth`, deeper than
+    /// every other that waits.
+    fn waits_from_cwd(&mut self, depth: usize) {
+        if depth <= 1 {
+            self.one = true;
+        } else {
+            let key = self.key(depth);
+            self.cwd.waits(key);
+        }
+    }
+
+    /// The same for a reader of the home.
+    fn waits_from_home(&mut self, depth: usize) {
+        if depth <= 1 {
+            self.one = true;
+        } else {
+            let key = self.key(depth);
+            self.home.waits(key);
+        }
+    }
+
+    /// The component whose name lies from `at` to `end` is pushed: the
+    /// readers that wait read it, and none waits.
+    fn push(&mut self, at: usize, end: usize, tail: bool) {
+        let cwd = self.cwd.pushed();
+        let home = self.home.pushed();
+        self.steps.push(Step {
+            at,
+            end,
+            tail,
+            one: std::mem::take(&mut self.one),
+            cwd,
+            home,
+        });
+    }
+
+    /// A `..`, with the working directory `k` components deep: the
+    /// component on top, if any, is taken off, and its readers wait again
+    /// with those that waited after it, each of those a component higher
+    /// up; a start inside it also leaves a reader of the working directory
+    /// waiting.
+    fn pop(&mut self, k: usize) {
+        let step = self.steps.pop();
+        if step.is_none() {
+            self.base -= 1;
+        }
+        let height = self.height(self.steps.len());
+        let one = step.as_ref().is_some_and(|step| step.one);
+        let tail = step.as_ref().is_some_and(|step| step.tail);
+        let mut extra = None;
+        if tail {
+            if k == 0 {
+                self.one = true;
+            } else {
+                extra = Some(isize::try_from(k + 1).unwrap_or(isize::MAX) - height);
+            }
+        }
+        let reached_cwd = self.cwd.popped(
+            step.as_ref().map(|step| step.cwd),
+            extra,
+            height,
+            &mut self.spare,
+        );
+        let reached_home = self.home.popped(
+            step.as_ref().map(|step| step.home),
+            None,
+            height,
+            &mut self.spare,
+        );
+        // After the first component a reader at depth 1 already waits for
+        // the `..`'s own `/`, so these change no decision; they keep the
+        // flag right without leaning on that.
+        self.one |= one || reached_cwd || reached_home;
+    }
+
+    /// The name of the `i`-th component.
+    fn name(&self, i: usize) -> &'a str {
+        let step = &self.steps[i];
+        &self.form[step.at..step.end]
+    }
+
+    /// The deepest reader of the working directory or of the home whose
+    /// first own component is the `i`-th, if any.
+    fn deepest_at(&self, i: usize) -> (Option<usize>, Option<usize>) {
+        let step = &self.steps[i];
+        let height = self.height(i);
+        // The last key is the deepest. A reader past a protected directory
+        // is refused when it is made, the only new one of its kind, so the
+        // first would answer alike; the last says what is meant.
+        let deepest = |keys: &Keys, (start, end): (usize, usize)| {
+            keys.keys[start..end]
+                .last()
+                .map(|&key| usize::try_from(key + height).unwrap_or(0))
+        };
+        (
+            deepest(&self.cwd, step.cwd).or(step.one.then_some(1)),
+            deepest(&self.home, step.home),
+        )
+    }
+
+    /// The deepest reader of the working directory or of the home that
+    /// waits, if any.
+    fn deepest_waiting(&self) -> (Option<usize>, Option<usize>) {
+        let height = self.height(self.steps.len());
+        // The deepest, as in [`Self::deepest_at`], where the first would
+        // answer alike.
+        let deepest = |keys: &Keys| {
+            keys.waiting()
+                .last()
+                .map(|&key| usize::try_from(key + height).unwrap_or(0))
+        };
+        (
+            deepest(&self.cwd).or(self.one.then_some(1)),
+            deepest(&self.home),
+        )
+    }
+
+    /// Whether the `i`-th component is a first own component at `depth` of
+    /// a reader of the working directory.
+    fn cwd_has(&self, i: usize, depth: usize) -> bool {
+        self.has(&self.cwd, self.steps[i].cwd, i, depth)
+    }
+
+    /// The same as [`Self::cwd_has`] for readers of the home.
+    fn home_has(&self, i: usize, depth: usize) -> bool {
+        self.has(&self.home, self.steps[i].home, i, depth)
+    }
+
+    fn has(&self, keys: &Keys, (start, end): (usize, usize), i: usize, depth: usize) -> bool {
+        if depth <= 1 {
+            return self.steps[i].one;
+        }
+        let key = isize::try_from(depth).unwrap_or(isize::MAX) - self.height(i);
+        keys.keys[start..end].binary_search(&key).is_ok()
+    }
+}
+
+impl Walk {
+    fn new(cwd: &str, home: Option<&str>, dirs: &BTreeSet<String>) -> Walk {
+        let parts = |path: &str| -> Vec<String> {
+            path.split('/')
+                .filter(|part| !part.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        let shared = |base: &[String], dir: &[String]| {
+            dir.iter()
+                .zip(base)
+                .take_while(|(part, of_base)| part == of_base)
+                .count()
+        };
+        let cwd_parts = parts(cwd);
+        let home_parts = home.map(parts);
+        let dirs: Vec<WalkDir> = dirs
+            .iter()
+            .map(|dir| {
+                let dir = parts(dir);
+                WalkDir {
+                    from_cwd: shared(&cwd_parts, &dir),
+                    from_home: home_parts.as_deref().map(|home| shared(home, &dir)),
+                    parts: dir,
+                }
+            })
+            .collect();
+        let inside = |shares: &dyn Fn(&WalkDir) -> Option<usize>| {
+            dirs.iter()
+                .filter(|dir| shares(dir) == Some(dir.parts.len()))
+                .map(|dir| dir.parts.len())
+                .min()
+        };
+        let mut last_begins = vec![false; 256];
+        for byte in dirs
+            .iter()
+            .filter_map(|dir| dir.parts.last()?.bytes().next())
+        {
+            last_begins[usize::from(byte)] = true;
+        }
+        Walk {
+            cwd: cwd_parts.len(),
+            home: home_parts.as_ref().map(Vec::len),
+            cwd_inside: inside(&|dir| Some(dir.from_cwd)),
+            home_inside: inside(&|dir| dir.from_home),
+            dirs,
+            last_begins,
+        }
+    }
+
+    /// Whether a reader that waits on `stack` stands at or under a
+    /// protected directory that the working directory or the home is or
+    /// lies under.
+    fn inside(&self, stack: &Stack<'_>) -> bool {
+        let (cwd, home) = stack.deepest_waiting();
+        self.past(cwd, home)
+    }
+
+    /// Whether `cwd` or `home`, the depth of the deepest reader of the
+    /// working directory or of the home, is past the protected directory
+    /// that the one or the other is or lies under.
+    fn past(&self, cwd: Option<usize>, home: Option<usize>) -> bool {
+        let past = |inside: Option<usize>, depth: Option<usize>| {
+            inside.is_some_and(|parts| depth.is_some_and(|depth| depth > parts))
+        };
+        past(self.cwd_inside, cwd) || past(self.home_inside, home)
+    }
+
+    /// The same for the readers whose first own component is the `i`-th of
+    /// `stack`.
+    fn inside_at(&self, stack: &Stack<'_>, i: usize) -> bool {
+        let (cwd, home) = stack.deepest_at(i);
+        let tail = stack.steps[i].tail;
+        self.past(cwd, home)
+            || self
+                .cwd_inside
+                .is_some_and(|parts| tail && self.cwd + 1 > parts)
+    }
+}
+
+impl WalkDir {
+    /// Whether the last components of `stack` are this directory's for a
+    /// family of readers whose base shares `shared` first components with
+    /// it, its depths read by `depths`, and its tails at depth `tail_at`.
+    /// For each depth `r` up to the shared components and one more, the
+    /// last `m - r + 1` components are the directory's from its `r`-th: the
+    /// first holds `r` and is that component (or, at `tail_at`, ends in it
+    /// after a start), those between are theirs, and the last starts with
+    /// the directory's last, the name not going on after it.
+    fn matched<'a>(
+        &self,
+        stack: &Stack<'a>,
+        top: &str,
+        shared: usize,
+        holds: impl Fn(&Stack<'a>, usize, usize) -> bool,
+        tail_at: Option<usize>,
+    ) -> bool {
+        let m = self.parts.len();
+        let steps = &stack.steps;
+        let (Some(step), Some(last)) = (steps.last(), self.parts.last()) else {
+            return false;
+        };
+        // The top component ends every match. If it does not start with the
+        // directory's last component, only a start inside it can hold that
+        // component, as the first and only own component at `tail_at`.
+        if !ends_as(top, last) {
+            return m <= shared + 1 && tail_at == Some(m) && step.tail && tail_holds(top, last);
+        }
+        let w = steps.len();
+        (1..=m.min(shared + 1)).any(|r| {
+            let own = m - r + 1;
+            if own > w {
+                return false;
+            }
+            let first = w - own;
+            let name = if own == 1 { top } else { stack.name(first) };
+            let held = holds(stack, first, r);
+            let tailed = tail_at == Some(r) && steps[first].tail;
+            if own == 1 {
+                return (held && ends_as(name, last)) || (tailed && tail_holds(name, last));
+            }
+            let opens = (held && name == self.parts[r - 1])
+                || (tailed && tail_is(name, &self.parts[r - 1]));
+            opens
+                && (first + 1..w - 1)
+                    .zip(&self.parts[r..m - 1])
+                    .all(|(i, part)| stack.name(i) == part)
+                && ends_as(top, last)
+        })
+    }
+}
+
+/// What the starts inside one component leave (rule 5's walk).
+struct Starts {
+    /// Whether one leaves a name.
+    tail: bool,
+    /// Whether one leaves `.`: a reader of the working directory then waits
+    /// for the next component at the depth after the working directory's.
+    dot: bool,
+    /// Whether one leaves `..`: a reader then waits at the working
+    /// directory's own depth, one component taken off.
+    dot_dot: bool,
+    /// Whether a `~` stands alone at one: a reader of the home then waits
+    /// for the next component.
+    home: bool,
+    /// Whether a `~` stands at one, cut before a character a name does not
+    /// go on after: a reader then takes the home itself (`ls ~&`).
+    home_itself: bool,
+}
+
+impl Starts {
+    /// The starts inside `name`, the string's first component when `first`
+    /// (then the string's start is one, its reader already counted), with
+    /// the home `home` components deep, if there is one.
+    fn of(name: &str, first: bool, home: Option<usize>) -> Starts {
+        // `~` and then a character that ends a name.
+        let cut = |rest: &str| {
+            rest.strip_prefix('~')
+                .and_then(|after| after.chars().next())
+                .is_some_and(|c| !name_goes_on(c))
+        };
+        let mut starts = Starts {
+            tail: false,
+            dot: false,
+            dot_dot: false,
+            home: home.is_some() && first && name == "~",
+            home_itself: home.is_some() && first && cut(name),
+        };
+        for (at, c) in name.char_indices() {
+            if !a_path_starts_after(c) {
+                continue;
+            }
+            match &name[at + c.len_utf8()..] {
+                "" => {}
+                "." => starts.dot = true,
+                ".." => starts.dot_dot = true,
+                rest => {
+                    starts.tail = true;
+                    if rest == "~" && home.is_some() {
+                        starts.home = true;
+                    }
+                    if cut(rest) && home.is_some() {
+                        starts.home_itself = true;
+                    }
+                }
+            }
+        }
+        starts
+    }
+}
+
+/// `path` with `.` dropped, `..` taking off the component before it (never
+/// past the root), and repeated `/` folded, as absolute text: a relative
+/// `path` is read from `/`.
+fn lexical(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// `path` as a WHATWG URL reader resolves it before it decodes (rule 5):
+/// split on `/` only, empty segments kept, `.` and `..` also spelled with
+/// `%2e` in any case, and `..` taking off the segment before it, an empty
+/// one too (`/p//%2e%2e/state` is `/p/state`); then percent-decoded, so a
+/// `%2f` inside a segment becomes a `/` only after `..` is resolved.
+fn url_lexical(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.strip_prefix('/').unwrap_or(path).split('/') {
+        match segment.to_ascii_lowercase().replace("%2e", ".").as_str() {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(segment),
+        }
+    }
+    percent_decoded(&format!("/{}", parts.join("/")))
+}
+
+/// `text` with each `%XX` hex escape decoded once; an escape that is not
+/// two hex digits is kept as it is. Bytes that are not UTF-8 become U+FFFD,
+/// as servers that decode lossily read them: a decoding failure never
+/// means no decoded reading.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |b: u8| char::from(b).to_digit(16);
+        if bytes[at] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(at + 1).copied().and_then(hex),
+                bytes.get(at + 2).copied().and_then(hex),
+            )
+        {
+            out.push(u8::try_from(high * 16 + low).unwrap_or(b'%'));
+            at += 3;
+            continue;
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `text` with JSON's escapes undone once, as text, with no parser: `\"`,
+/// `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t` and `\uXXXX` (a surrogate pair
+/// is one character, and a lone surrogate U+FFFD). Anything else is kept.
+fn json_unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let hex4 = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| -> Option<u32> {
+        let digits: String = chars.clone().take(4).collect();
+        if digits.len() == 4 && digits.chars().all(|c| c.is_ascii_hexdigit()) {
+            for _ in 0..4 {
+                chars.next();
+            }
+            u32::from_str_radix(&digits, 16).ok()
+        } else {
+            None
+        }
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some(escaped @ ('"' | '\\' | '/')) => {
+                chars.next();
+                out.push(escaped);
+            }
+            Some('b') => {
+                chars.next();
+                out.push('\u{8}');
+            }
+            Some('f') => {
+                chars.next();
+                out.push('\u{c}');
+            }
+            Some('n') => {
+                chars.next();
+                out.push('\n');
+            }
+            Some('r') => {
+                chars.next();
+                out.push('\r');
+            }
+            Some('t') => {
+                chars.next();
+                out.push('\t');
+            }
+            Some('u') => {
+                let mut ahead = chars.clone();
+                ahead.next();
+                match hex4(&mut ahead) {
+                    Some(high @ 0xD800..=0xDBFF) => {
+                        let mut low_ahead = ahead.clone();
+                        let low = (low_ahead.next() == Some('\\') && low_ahead.next() == Some('u'))
+                            .then(|| hex4(&mut low_ahead))
+                            .flatten()
+                            .filter(|low| (0xDC00..=0xDFFF).contains(low));
+                        match low {
+                            Some(low) => {
+                                let code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
+                                out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                                chars = low_ahead;
+                            }
+                            None => {
+                                out.push('\u{fffd}');
+                                chars = ahead;
+                            }
+                        }
+                    }
+                    Some(code) => {
+                        out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        chars = ahead;
+                    }
+                    None => out.push('\\'),
+                }
+            }
+            _ => out.push('\\'),
+        }
+    }
+    out
+}

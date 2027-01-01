@@ -14,7 +14,7 @@ use callgate_policy::{Rule, Verdict};
 use proptest::prelude::*;
 use serde_json::json;
 
-use crate::support::{call, gate, policy};
+use crate::support::{FixedState as _, call, gate, policy};
 
 /// Everything allowed, but `deny` once the run has read both untrusted and
 /// private data, and `ask` for a call that publishes after untrusted data.
@@ -32,7 +32,7 @@ async fn gat_004_check_decides_with_the_run_taint_it_is_given_and_records_it() {
     let (gate, in_force, log) = gate(trifecta());
     // A call with no labels has the pessimistic default, `public` among them.
     let clean = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("repo.create_pull_request", json!({})),
             &RunState::new("run_1"),
@@ -41,7 +41,7 @@ async fn gat_004_check_decides_with_the_run_taint_it_is_given_and_records_it() {
     assert!(matches!(clean, Outcome::Allowed(_)), "{clean:?}");
 
     let read = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("repo.create_pull_request", json!({})),
             &RunState::new("run_2").taint(["untrusted"]),
@@ -50,7 +50,7 @@ async fn gat_004_check_decides_with_the_run_taint_it_is_given_and_records_it() {
     assert!(matches!(read, Outcome::Denied(_)), "{read:?}");
 
     let both = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("repo.create_pull_request", json!({})),
             &RunState::new("run_3").taint(["untrusted", "private"]),
@@ -75,7 +75,7 @@ async fn gat_004_check_decides_with_the_run_taint_it_is_given_and_records_it() {
 async fn gat_004_a_label_given_twice_is_recorded_once() {
     let (gate, in_force, log) = gate(trifecta());
     let _ = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("a.b", json!({})),
             &RunState::new("run_1").taint(["untrusted", "untrusted", "finance"]),
@@ -117,7 +117,7 @@ proptest! {
         };
         let decide = |labels: Vec<&'static str>| {
             let (gate, in_force, log) = gate(trifecta());
-            let _ = runtime.block_on(gate.check(&in_force,
+            let _ = runtime.block_on(gate.check_fixed(&in_force,
                 &call(tool, json!({"n": 1})),
                 &RunState::new("run_p").taint(labels),
             ));

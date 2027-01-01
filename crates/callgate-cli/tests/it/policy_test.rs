@@ -30,6 +30,7 @@ use std::path::Path;
 use callgate_gate::{Call, Gate, InForce, MemoryDecisionLog, RunState};
 use callgate_policy::labels::{Kind, LabelUse, Origin};
 use callgate_policy::{Rule, Verdict};
+use callgate_testkit::gate::FixedState as _;
 use serde_json::{Value, json};
 
 use crate::support::{Run, callgate};
@@ -588,7 +589,7 @@ verdict = "deny"
             })
             .collect();
         let outcome = runtime.block_on(
-            gate.check(
+            gate.check_fixed(
                 &in_force,
                 &Call::new(tool, json!({})).labels(uses),
                 &RunState::new(format!("run_{i}"))
