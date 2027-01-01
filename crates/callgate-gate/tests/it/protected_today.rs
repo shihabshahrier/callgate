@@ -441,6 +441,63 @@ fn gat_002_822_the_texts_of_each_condition_are_answered_as_before() {
     }
 }
 
+/// #822: the same facts where a base itself holds a `%`, so that every form
+/// is read: here breaking a fact changes an answer, which another path does
+/// not give back. The random row found the texts (the tester's, 8286451324).
+#[test]
+fn gat_002_822_each_fact_shows_where_a_base_holds_a_percent_sign() {
+    let layout = |dirs: &[&str], cwd: &str, home: &str| {
+        both("its own", &["/c/callgate.toml"], dirs, cwd, Some(home), &[])
+    };
+    let in_state = || layout(&["/p/state"], "/p/st%61te", HOME);
+    let keys = || layout(&["/home/u/keys"], "/p", "/home/u/k%65ys");
+    let cases = [
+        (in_state(), "%252f..", true, "rule 5 decodes once"),
+        (keys(), "~%2525", false, "no trim takes a `%`"),
+        (in_state(), "%2E%2e", false, "no trim takes a hex digit"),
+        (keys(), "a~/%?x", false, "the same, up to a `?`"),
+        (
+            layout(&["/p/\u{e9}t"], "/p/x%41", HOME),
+            "/p/%c3/%a9t",
+            false,
+            "a `/` ends an unfinished character",
+        ),
+        (
+            keys(),
+            "te%h%23:(%25%~/k%65ysh%23:",
+            false,
+            "no cut is at a `%`",
+        ),
+    ];
+    for (layout, text, refused, fact) in cases {
+        assert_eq!(
+            layout.today.names(text),
+            refused,
+            "{fact}: {text:?}, as it was"
+        );
+        assert_eq!(layout.now.names(text), refused, "{fact}: {text:?}");
+    }
+}
+
+/// #822, P5a: a name that one cut splits is read in the tokens of a cut that
+/// does not: the quotes hold `file:p/x,y`, which a URL reader reads as
+/// `/p/x,y`, and the cut at `,` only its halves (8284466990).
+#[test]
+fn gat_002_822_a_name_that_a_cut_splits_is_read_in_a_cut_that_does_not() {
+    let layout = both(
+        "a working directory apart",
+        &["/c/callgate.toml"],
+        &["/p/x,y"],
+        "/w",
+        Some(HOME),
+        &[],
+    );
+    for (text, refused) in [("a=\"file:p/x,y\"", true), ("a=\"file:p/x,z\"", false)] {
+        assert_eq!(layout.today.names(text), refused, "{text:?}, as it was");
+        assert_eq!(layout.now.names(text), refused, "{text:?}");
+    }
+}
+
 /// #822, P5b: a token answered no in one reading stands for itself alone in
 /// the next. The first token is in both readings; the second, a byte apart
 /// from it once its letter is decoded, names the path, which only a URL

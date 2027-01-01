@@ -523,6 +523,19 @@ fn gat_002_822_a_percent_sign_that_decodes_to_nothing_costs_no_path_and_no_word(
     assert_eq!(readings, text.len() + "\u{e9}".len(), "{text:?}");
 }
 
+/// #822, P1: an escape that decodes to no protected directory's last
+/// component makes rule 5 read nothing apart.
+#[test]
+fn gat_002_822_an_escape_that_makes_no_name_is_not_walked_or_cut() {
+    let paths = as_serve_sets_them();
+    let read = read_by(
+        &paths,
+        "a%20b c%2fd",
+        [Pass::Walk, Pass::DirToken, Pass::Source],
+    );
+    assert_eq!(read, [0; 3], "walked, cut and read by rule 5");
+}
+
 /// #822, P2: an escape that decodes to something else than `proc/` or `dev/`
 /// makes rule 4 resolve no path, also in a text that holds `proc`.
 #[test]
