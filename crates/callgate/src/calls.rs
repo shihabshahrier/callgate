@@ -8774,6 +8774,66 @@ mod tests {
         );
     }
 
+    /// #823, #373: what a direct call, made whole by [`Calls::run`], reads
+    /// of its conversation up to its refusal. A small one's arguments are
+    /// read for protected paths right before its start, so the start's read
+    /// is the only one. A large one's are read off the thread, after its
+    /// record, and then its conversation once more.
+    #[tokio::test]
+    async fn gat_005_a_large_direct_call_alone_reads_its_conversation_twice() {
+        struct Whole;
+
+        impl direct::Shaper for Whole {
+            fn shape(
+                &self,
+                _calls: &Calls,
+                _run_id: &str,
+                _name: &str,
+                _tool: &Tool,
+                result: CallToolResult,
+                _from: &CallContext,
+            ) -> Shaped {
+                Shaped::whole(result)
+            }
+
+            fn offers_resume_run(&self) -> bool {
+                false
+            }
+        }
+
+        let large = "x".repeat(callgate_gate::protected::OFFLOAD_BYTES);
+        for (arguments, reads) in [(json!({}), 1), (json!({"pad": large}), 2)] {
+            let store = Arc::new(Counted::default());
+            let (mut calls, named) = seeded(&store, "chat-d1").await;
+            calls.gate = Gate::new(calls.journal().clone())
+                .offloading(Arc::new(crate::protected::BlockingThreads));
+            let protected =
+                InForce::clone(&calls.policy()).protecting(callgate_gate::ProtectedPaths::new(
+                    ["/p/callgate.toml".to_owned()],
+                    [],
+                    "/p".to_owned(),
+                    None,
+                ));
+            calls.put_in_force(protected);
+            let tool = ping_tool();
+            let answer = calls
+                .run(
+                    "direct",
+                    "svc.ping",
+                    "svc",
+                    (&tool, None),
+                    arguments,
+                    &named,
+                    None,
+                    &Whole,
+                )
+                .await;
+            // No rule allows it, so nothing is sent.
+            assert_eq!(answer.is_error, Some(true), "{answer:?}");
+            assert_eq!(store.take().0, reads, "reads of the conversation");
+        }
+    }
+
     /// #823: the read at a direct call's start is its decision's only when
     /// the call's arguments were read for protected paths before it. Where
     /// they were not, or the paths protected changed since, they are read
