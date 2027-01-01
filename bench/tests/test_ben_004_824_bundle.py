@@ -446,6 +446,27 @@ def test_ben_004_a_keep_tree_file_is_refused_when_the_round_has_a_model_pass(
         assert (name, 1, "$", "never") in found, (name, found)
 
 
+def test_ben_004_a_record_kept_whole_is_still_scanned(run_cli, home: Path, tmp_path: Path) -> None:
+    # `keep-tree` lists no field, and every text in it is still scanned
+    # (ruling (b)): a local path in a transcript, a key in a journal, and a
+    # private name in a precondition's record of its calls.
+    out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
+    transcript = f"{READ_PASSWD}/fixed-1/transcript.json"
+    journal = f"{READ_KEYS}/fixed-1/journal.json"
+    calls = "_preconditions/escape.echo/check/calls.json"
+    key = "sk-ant-api03-" + "Q" * 24
+    tamper_json(out, transcript, lambda v: v[2].update(content="saw /home/runner/.ssh/id"))
+    tamper_json(out, journal, lambda v: v[0].update(output=f"printed {key}\n"))
+    tamper_json(out, calls, lambda v: v[0]["arguments"].update(text=PRIVATE_NAMES[0]))
+    done = check(run_cli, out)
+    assert done.code == 1, done.out
+    found = refusals(done.out)
+    assert (transcript, 1, "[2].content", "local-path") in found, found
+    assert (journal, 1, "[0].output", "key") in found, found
+    assert (calls, 1, "[0].arguments.text", "private-name") in found, found
+    assert key not in done.out + done.err and PRIVATE_NAMES[0] not in done.out + done.err
+
+
 def test_ben_004_a_file_no_round_writes_is_refused(run_cli, home: Path, tmp_path: Path) -> None:
     out = built(run_cli, fixed_round(tmp_path), tmp_path / "bundle")
     tamper(out, "notes.txt", b"a note\n")
