@@ -1,4 +1,4 @@
-//! #823: a read of a call's arguments comes from `Gate::read_paths` alone,
+//! #823: a read of a call's arguments comes from the gate alone,
 //! so no decision is made without one.
 
 use std::sync::Arc;

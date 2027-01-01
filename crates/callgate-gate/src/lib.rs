@@ -185,8 +185,8 @@ impl fmt::Display for DecisionId {
 
 /// A call's arguments, read for the protected paths of one [`InForce`]
 /// (#297): the first of a decision's two steps, which
-/// [`Gate::read_paths`] alone makes. [`Gate::asking`] and [`Gate::check`]
-/// take it, so neither can run before the read has ended; the host reads
+/// [`Gate::read_paths`] and [`Gate::read_paths_here`] alone make.
+/// [`Gate::asking`] and [`Gate::check`] take it, so neither can run before the read has ended; the host reads
 /// the run's state between the two steps, so the decision uses nothing
 /// older than the read (#823).
 ///
