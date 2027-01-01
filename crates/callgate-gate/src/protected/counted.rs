@@ -370,12 +370,14 @@ fn gat_002_815_the_count_runs_over_the_whole_call() {
 
 /// A path's units are those of the path as it is read: the same text takes
 /// more under a longer base, once for each base, and under more protected
-/// names. From inside a protected directory a path of the text is a protected
-/// one, so that check ends at it, and its units say nothing of the others'.
+/// names. The text holds a protected directory's last component, without
+/// which rule 5 makes no path of it (#822). From inside a protected directory
+/// a path of the text is a protected one, so that check ends at it, and its
+/// units say nothing of the others'.
 #[test]
 fn gat_002_815_the_units_follow_the_setup() {
     let setups = setups();
-    let text = json!("100% a/b,c/../d ~/e% dev/x;y=proc/z");
+    let text = json!("100% a/xstate,c/../d ~/xstate dev/x;y=proc/z");
     let units: Vec<(&str, (u64, bool))> = setups
         .iter()
         .map(|(setup, paths)| (*setup, whole(paths, &text)))
