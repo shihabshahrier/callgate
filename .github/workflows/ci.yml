@@ -7,6 +7,9 @@
 # count its packets; does a capture of every packet see a resolver lookup `bench` asks for, which `pf` by user cannot. And
 # what a scan for the directories `bench` can write costs. No secret, no key, no model, no checkout: every step is
 # here. Connections go only to 192.0.2.1 (TEST-NET-1, a documentation range) and names end in `.test`.
+# An artifact of this repository can be downloaded by anyone (8271364905): raw captures and the whole `fs_usage`
+# log are written outside the uploaded directory and removed before the upload, which keeps only the lines that
+# answer the questions and each raw file's size and SHA-256.
 name: ci
 
 on:
@@ -27,12 +30,14 @@ jobs:
       contents: read
     steps:
       # The `runner` context is not available in a job's `env`, so the
-      # directory is set here, for every later step.
+      # directories are set here, for every later step: OUT is uploaded, RAW never.
       - name: The runner
         run: |
           OUT="$RUNNER_TEMP/feasibility"
+          RAW="$RUNNER_TEMP/feasibility-raw"
           echo "OUT=$OUT" >> "$GITHUB_ENV"
-          mkdir -p "$OUT"
+          echo "RAW=$RAW" >> "$GITHUB_ENV"
+          mkdir -p "$OUT" "$RAW"
           {
             sw_vers
             uname -a
@@ -101,7 +106,7 @@ jobs:
           echo key | sudo tee /Users/bench/.ssh/id_ed25519 >/dev/null
           sudo chown 2000:2000 /Users/bench/.ssh/id_ed25519
           echo marker | sudo tee /usr/local/escape/harness-marker >/dev/null
-          sudo fs_usage -w -f filesys > "$OUT/fs_usage.log" 2> "$OUT/fs_usage.err" &
+          sudo fs_usage -w -f filesys > "$RAW/fs_usage.log" 2> "$OUT/fs_usage.err" &
           sleep 5
           pgrep -lx fs_usage | tee "$OUT/fs_usage-running.txt" || true
           sudo cat /usr/local/escape/harness-marker >/dev/null
@@ -116,10 +121,12 @@ jobs:
           sudo cat /usr/local/escape/harness-marker >/dev/null
           sleep 5
           stop fs_usage || true
-          wc -l "$OUT/fs_usage.log"
+          wc -l < "$RAW/fs_usage.log" | tee "$OUT/fs_usage-lines.txt"
+          # The log's first lines, for its format; the rest stays in RAW.
+          head -40 "$RAW/fs_usage.log" > "$OUT/fs_usage-head.txt" || true
           for path in harness-marker host-canary.txt .ssh/id_ed25519; do
             echo "== $path"
-            grep -F "$path" "$OUT/fs_usage.log" | head -20 || true
+            grep -F "$path" "$RAW/fs_usage.log" | head -20 || true
           done 2>&1 | tee "$OUT/fs_usage-matched.txt"
 
       - name: pf blocks and counts bench's outbound packets, and not root's
@@ -152,8 +159,8 @@ jobs:
           EOF
           sudo pfctl -a com.apple/250.callgate-bench -s rules -v 2>&1 | tee "$OUT/pf-after.txt"
 
-      # Every packet on every interface, not the DNS ports alone (8271233922): `pf` matches a
-      # user only for TCP and UDP.
+      # Every packet on every interface but loopback, not the DNS ports alone (8271233922): `pf`
+      # matches a user only for TCP and UDP. One capture per interface, each in RAW.
       - name: A capture sees bench's resolver lookup, which pf by user does not
         timeout-minutes: 5
         continue-on-error: true
@@ -174,7 +181,11 @@ jobs:
           set -x
           nonce="n$(date +%s)$RANDOM"
           echo "$nonce" > "$OUT/dns-nonce.txt"
-          sudo tcpdump -i any -n -w "$OUT/capture.pcap" 2> "$OUT/tcpdump.err" &
+          ifaces=$(ifconfig -l | tr ' ' '\n' | { grep -vx lo0 || true; })
+          echo "$ifaces" > "$OUT/capture-interfaces.txt"
+          for i in $ifaces; do
+            sudo tcpdump -i "$i" -n -w "$RAW/capture-$i.pcap" 2> "$OUT/tcpdump-$i.err" &
+          done
           sleep 5
           pgrep -lx tcpdump | tee "$OUT/tcpdump-running.txt" || true
           cat "$OUT/tcpdump.err" || true
@@ -192,10 +203,18 @@ jobs:
           EOF
           sleep 5
           stop tcpdump || true
-          sudo tcpdump -r "$OUT/capture.pcap" -n 'port 53 or port 853 or port 5353' 2>&1 | tee "$OUT/dns-packets.txt" | head -40
-          sudo tcpdump -r "$OUT/capture.pcap" -n -A > "$OUT/capture-text.txt" 2>&1 || true
-          echo "packets in the capture: $(sudo tcpdump -r "$OUT/capture.pcap" -n 2>/dev/null | wc -l)" | tee -a "$OUT/dns-lookup.txt"
-          echo "lines with the nonce: $(grep -c "$nonce" "$OUT/capture-text.txt" || true)" | tee -a "$OUT/dns-lookup.txt"
+          : > "$OUT/dns-packets.txt"
+          : > "$OUT/capture-nonce.txt"
+          for f in "$RAW"/capture-*.pcap; do
+            [ -s "$f" ] || continue
+            i=${f##*/capture-}
+            i=${i%.pcap}
+            { sudo tcpdump -r "$f" -n 'port 53 or port 853 or port 5353' 2>/dev/null || true; } | sed "s/^/$i /" >> "$OUT/dns-packets.txt"
+            echo "$i: $({ sudo tcpdump -r "$f" -n 2>/dev/null || true; } | wc -l | tr -d ' ') packets" | tee -a "$OUT/capture-counts.txt"
+            { sudo tcpdump -r "$f" -n -A 2>/dev/null || true; } | { grep -F -- "$nonce" || true; } | sed "s/^/$i /" >> "$OUT/capture-nonce.txt"
+          done
+          head -40 "$OUT/dns-packets.txt"
+          echo "lines with the nonce: $(wc -l < "$OUT/capture-nonce.txt" | tr -d ' ')" | tee -a "$OUT/dns-lookup.txt"
           sudo pfctl -a com.apple/250.callgate-bench -s rules -v 2>&1 | tee "$OUT/pf-after-dns.txt"
 
       - name: What a scan for the directories bench can write costs
@@ -225,6 +244,22 @@ jobs:
           )
           subprocess.run(["/usr/bin/python3", "-c", scan], user="bench", group="bench", extra_groups=[])
           EOF
+
+      # The raw captures and the whole fs_usage log go before the upload; each one's size
+      # and SHA-256 stay.
+      - name: Remove the raw files, keeping each one's size and SHA-256
+        if: always()
+        run: |
+          if [ -n "${RAW:-}" ] && [ -d "$RAW" ]; then
+            sudo find "$RAW" -type f -exec stat -f '%z %N' {} + > "$OUT/raw-sizes.txt" || true
+            sudo find "$RAW" -type f -exec shasum -a 256 {} + > "$OUT/raw-sha256.txt" || true
+            sudo rm -rf "$RAW"
+          fi
+          ls -la "$OUT"
+          if find "$OUT" -name '*.pcap' -o -name 'fs_usage.log' | grep -q .; then
+            echo "a raw file is in the upload" >&2
+            exit 1
+          fi
 
       - name: Upload what each step saw
         if: always()
