@@ -1067,7 +1067,14 @@ async fn con_005_a_tool_that_changed_with_the_session_is_not_called(
 /// that was never stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_a_check_that_outlasts_the_deadline_is_not_sent_in_time() {
-    let setup = Setup::new("code", "50s", "timeout = \"2s\"").await;
+    // `load = "first_use"` (CON-001, #485; 8268542708 on #786): the row's
+    // listings are the calls' own, with nothing of the load's between them.
+    let setup = Setup::new(
+        "code",
+        "50s",
+        "timeout = \"2s\"\n\n[servers]\nload = \"first_use\"",
+    )
+    .await;
     let (child, client) = setup.serve().await;
     direct(&client, "ping").await;
     setup.svc.with(|state| {
@@ -1140,7 +1147,9 @@ async fn con_005_the_first_listing_after_an_ended_session_is_right(#[case] way: 
 /// A listing is asked for twice at most.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_a_listing_that_meets_two_ended_sessions_fails() {
-    let setup = Setup::new("code", "50s", "").await;
+    // `load = "first_use"` (CON-001, #485; 8268542708 on #786): the row's
+    // listings are the calls' own, with nothing of the load's between them.
+    let setup = Setup::new("code", "50s", "\n[servers]\nload = \"first_use\"").await;
     let (child, client) = setup.serve().await;
     direct(&client, "ping").await;
     let before = setup.svc.posts("tools/list");
