@@ -37,8 +37,8 @@ use std::time::Duration;
 
 use callgate_catalog::plan::{Argument, Context, Kind, Plan, PlanError, Site, Tools};
 use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint, Unnamed};
-use callgate_gate::{Call, InForce, Previewed, RunState};
-use callgate_policy::labels::{LabelUse, split};
+use callgate_gate::{Call, InForce, Previewed, RunState, SitePathsRead};
+use callgate_policy::labels::split;
 use callgate_policy::{Caller, Unknowns, Verdict};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use serde_json::{Value, json};
@@ -430,7 +430,32 @@ pub(crate) async fn analyze(
                 });
             }
         }
-        labelled.push((site, name, arguments, dynamic, uses, unknown, tool_hash));
+        // Its known arguments, read for protected paths before any taint
+        // is read below (#823).
+        let mut labels: Vec<String> = uses.iter().map(|used| used.label.clone()).collect();
+        labels.sort();
+        labels.dedup();
+        let call = Call::new(&name, arguments)
+            .caller(Caller::Code)
+            .labels(uses);
+        let unknowns = Unknowns {
+            arguments: dynamic,
+            opaque: site.opaque(),
+            labels: unknown,
+            // How many calls run before it is known only when the script runs.
+            run_calls: true,
+            run_taint: Vec::new(),
+        };
+        let paths = calls.read_site_paths(&in_force, &call, &unknowns).await;
+        labelled.push(Labelled {
+            site,
+            tool: name,
+            labels,
+            call,
+            unknowns,
+            paths,
+            tool_hash,
+        });
     }
     // The run's taint now, and the labels the script's own calls may add
     // to it. Every source site counts as run before every sink site, so a
@@ -463,23 +488,9 @@ pub(crate) async fn analyze(
     };
     // Pass 2: each site, decided with that taint.
     let mut decided = Vec::with_capacity(labelled.len());
-    for (site, name, arguments, dynamic, uses, unknown, tool_hash) in labelled {
-        decided.push(
-            decide(
-                calls,
-                &in_force,
-                run_id,
-                (&taint, &added, &conversation),
-                site,
-                name,
-                arguments,
-                dynamic,
-                uses,
-                unknown,
-                tool_hash,
-            )
-            .await,
-        );
+    for labelled in labelled {
+        let taints = (&taint, &added[..], &conversation[..]);
+        decided.push(decide(calls, &in_force, run_id, taints, labelled));
     }
     decided.sort_by_key(|d| (d.site.line, d.site.column));
     let policy_hash = in_force.hash().to_string();
@@ -553,44 +564,46 @@ fn position_names(site: &Site, table: Option<&Vec<String>>) -> Vec<Option<String
         .collect()
 }
 
+/// One site with its labels and the read of its known arguments for
+/// protected paths, before any taint is read.
+struct Labelled {
+    site: Site,
+    tool: String,
+    /// The labels of `call`, in order, one of each.
+    labels: Vec<String>,
+    call: Call,
+    /// What is not known of it before it runs.
+    unknowns: Unknowns,
+    paths: SitePathsRead,
+    /// Its tool's pinned definition hash.
+    tool_hash: String,
+}
+
 /// The gate's preview of one site, in a run whose taint is `taint`, of
 /// which `added` are labels only the script's own calls may add, and whose
-/// conversation's is `conversation` (GAT-005). `unknown_keys` are its
-/// arguments not known before it runs; `tool_hash` is its tool's pinned
-/// definition hash.
-#[allow(clippy::too_many_arguments)]
-async fn decide(
+/// conversation's is `conversation` (GAT-005).
+fn decide(
     calls: &Calls,
     in_force: &InForce,
     run_id: &str,
     (taint, added, conversation): (&BTreeSet<String>, &[String], &[String]),
-    site: Site,
-    tool: String,
-    arguments: Value,
-    unknown_keys: Vec<String>,
-    uses: Vec<LabelUse>,
-    unknown: Vec<String>,
-    tool_hash: String,
+    labelled: Labelled,
 ) -> Decision {
-    let mut labels: Vec<String> = uses.iter().map(|used| used.label.clone()).collect();
-    labels.sort();
-    labels.dedup();
-    let call = Call::new(&tool, arguments.clone())
-        .caller(Caller::Code)
-        .labels(uses);
+    let Labelled {
+        site,
+        tool,
+        labels,
+        call,
+        mut unknowns,
+        paths,
+        tool_hash,
+    } = labelled;
+    let arguments = call.args().clone();
     let run = RunState::new(run_id)
         .taint(taint.iter().cloned())
         .conversation_taint(conversation.iter().cloned());
-    let mut unknowns = Unknowns {
-        arguments: unknown_keys,
-        opaque: site.opaque(),
-        labels: unknown,
-        // How many calls run before it is known only when the script runs.
-        run_calls: true,
-        run_taint: Vec::new(),
-    };
     let dynamic = site.dynamic_keys();
-    let mut previewed = calls.preview(in_force, &call, &run, &unknowns).await;
+    let mut previewed = calls.preview(in_force, &call, &paths, &run, &unknowns);
     // A certain deny on the simulated taint is certain only if it is one
     // without the labels the script's own calls may add: else it is
     // decided when it runs (finding 4 of the review of #288).
@@ -600,7 +613,7 @@ async fn decide(
         && !added.is_empty()
     {
         unknowns.run_taint = added.to_vec();
-        if let Previewed::Policy(known) = calls.preview(in_force, &call, &run, &unknowns).await {
+        if let Previewed::Policy(known) = calls.preview(in_force, &call, &paths, &run, &unknowns) {
             if known.evaluation.verdict != Verdict::Deny || known.depends {
                 preview.depends = true;
             } else {

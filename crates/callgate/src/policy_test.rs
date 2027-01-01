@@ -1288,7 +1288,9 @@ impl Decider {
         } else {
             &self.gate
         };
-        let (id, approved) = match gate.check(&self.in_force, &request, &run).await {
+        // The fixture gives the run's state, so none is read after this.
+        let paths = gate.read_paths(&self.in_force, request.shared_args()).await;
+        let (id, approved) = match gate.check(&self.in_force, &request, &paths, &run).await {
             Outcome::Allowed(permit) => (permit.decision_id().to_string(), Verdict::Allow),
             Outcome::Denied(decision) => (decision.id.to_string(), decision.verdict),
             Outcome::NeedsApproval(ticket) if call.approved => {

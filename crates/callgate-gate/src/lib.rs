@@ -183,11 +183,48 @@ impl fmt::Display for DecisionId {
     }
 }
 
+/// A call's arguments, read for the protected paths of one [`InForce`]
+/// (#297): the first of a decision's two steps, which
+/// [`Gate::read_paths`] alone makes. [`Gate::asking`] and [`Gate::check`]
+/// take it, so neither can run before the read has ended; the host reads
+/// the run's state between the two steps, so the decision uses nothing
+/// older than the read (#823).
+///
+/// It is the read of these arguments and these paths: with a call that has
+/// other arguments, or under a value that protects other paths, it counts
+/// as naming a protected path.
+#[derive(Debug)]
+pub struct PathsRead {
+    args: Arc<Value>,
+    protected: Arc<ProtectedPaths>,
+    named: bool,
+}
+
+impl PathsRead {
+    /// Whether this is the read of `args` for the paths `in_force`
+    /// protects. When it is not, they are read again.
+    pub fn is_of(&self, in_force: &InForce, args: &Arc<Value>) -> bool {
+        Arc::ptr_eq(&self.args, args) && Arc::ptr_eq(&self.protected, in_force.protected())
+    }
+
+    /// Whether `call` is refused for it under `in_force`.
+    fn refuses(&self, in_force: &InForce, call: &Call) -> bool {
+        self.named || !self.is_of(in_force, &call.args)
+    }
+}
+
+/// The known arguments of a plan's site, read for protected paths: a
+/// [`PathsRead`] for [`Gate::preview_call`] alone, since a site's other
+/// arguments were not read.
+#[derive(Debug)]
+pub struct SitePathsRead(PathsRead);
+
 /// One call presented to the gate.
 #[derive(Debug, Clone)]
 pub struct Call {
     tool: String,
-    args: Value,
+    /// Shared with the [`PathsRead`] of them, and never changed.
+    args: Arc<Value>,
     caller: Caller,
     sequence: Option<u64>,
     idempotency_key: Option<String>,
@@ -298,10 +335,10 @@ impl Refused {
 
 impl Call {
     /// A call to `tool` (`server.tool`) with `args`, made directly.
-    pub fn new(tool: impl Into<String>, args: Value) -> Self {
+    pub fn new(tool: impl Into<String>, args: impl Into<Arc<Value>>) -> Self {
         Self {
             tool: tool.into(),
-            args,
+            args: args.into(),
             caller: Caller::Direct,
             sequence: None,
             idempotency_key: None,
@@ -454,6 +491,11 @@ impl Call {
 
     /// The call's arguments.
     pub fn args(&self) -> &Value {
+        &self.args
+    }
+
+    /// The call's arguments, as [`Gate::read_paths`] takes them.
+    pub fn shared_args(&self) -> &Arc<Value> {
         &self.args
     }
 }
@@ -1037,7 +1079,7 @@ impl Gate {
     fn facts(call: &Call, run: &RunState) -> (Vec<LabelUse>, CallFacts) {
         let used = call.labels.clone().unwrap_or_else(labels::pessimistic);
         let (sources, sinks) = labels::split(&used);
-        let facts = CallFacts::new(call.tool.clone(), call.args.clone())
+        let facts = CallFacts::new(call.tool.clone(), Value::clone(&call.args))
             .caller(call.caller)
             .sources(sources)
             .sinks(sinks)
@@ -1065,21 +1107,18 @@ impl Gate {
         in_force.policy().preview(&facts, unknowns)
     }
 
-    /// A plan site's preview (APP-001): the question [`check`](Self::check)
-    /// asks at runtime, in its order. First the protected paths, through
-    /// the same function: a site whose known arguments name one is refused
-    /// whatever its other arguments are, a certain deny (the ruling of 9
-    /// Dec on #288). Arguments in `unknowns` are not judged for this: the
-    /// runtime check stands for them. Then the policy
-    /// ([`preview`](Self::preview)). Nothing is recorded or allowed.
-    pub async fn preview_call(
+    /// The first step of a plan site's preview (APP-001): the arguments of
+    /// `call` that are not in `unknowns`, read for the paths `in_force`
+    /// protects as [`read_paths`](Self::read_paths) reads a call's.
+    /// Arguments in `unknowns` are not judged for this: the runtime check
+    /// stands for them.
+    pub async fn read_site_paths(
         &self,
         in_force: &InForce,
         call: &Call,
-        run: &RunState,
         unknowns: &Unknowns,
-    ) -> Previewed {
-        let known = match &call.args {
+    ) -> SitePathsRead {
+        let known = match call.args() {
             _ if unknowns.every_argument() => Value::Null,
             Value::Object(map) => Value::Object(
                 map.iter()
@@ -1090,7 +1129,28 @@ impl Gate {
             _ if !unknowns.arguments.is_empty() => Value::Null,
             other => other.clone(),
         };
-        if self.names_protected(in_force, &known).await {
+        let read = self.read_paths(in_force, &Arc::new(known)).await;
+        SitePathsRead(PathsRead {
+            args: Arc::clone(&call.args),
+            ..read
+        })
+    }
+
+    /// A plan site's preview (APP-001): the question [`check`](Self::check)
+    /// asks at runtime, in its order. First `paths`, the read of its known
+    /// arguments: a site that names a protected path in them is refused
+    /// whatever its other arguments are, a certain deny (the ruling of 9
+    /// Dec on #288). Then the policy ([`preview`](Self::preview)). Nothing
+    /// is recorded or allowed.
+    pub fn preview_call(
+        &self,
+        in_force: &InForce,
+        call: &Call,
+        paths: &SitePathsRead,
+        run: &RunState,
+        unknowns: &Unknowns,
+    ) -> Previewed {
+        if paths.0.refuses(in_force, call) {
             return Previewed::Protected;
         }
         Previewed::Policy(self.preview(in_force, call, run, unknowns))
@@ -1109,15 +1169,19 @@ impl Gate {
     /// the call or the ask's one record says why it did not (the ruling of
     /// 13 Dec on #288). A plan's site answers the ask only if each of these
     /// rules is among the rules the site was shown with (ruling 7).
-    pub async fn asking(
+    ///
+    /// `paths` is the read of the call's arguments, the one `check` takes
+    /// after it, and `run` was read once that had ended (#823).
+    pub fn asking(
         &self,
         in_force: &InForce,
         call: &Call,
+        paths: &PathsRead,
         run: &RunState,
     ) -> Option<Vec<String>> {
         if call.refused.is_some()
             || run.conversation_taint.is_none()
-            || self.names_protected(in_force, &call.args).await
+            || paths.refuses(in_force, call)
         {
             return None;
         }
@@ -1149,18 +1213,30 @@ impl Gate {
         self
     }
 
-    /// Whether `args` name a protected path (#297; I4). A large call is
-    /// read through the [`Offload`], when there is one; if that fails, the
-    /// call counts as naming one.
-    async fn names_protected(&self, in_force: &InForce, args: &Value) -> bool {
-        let protected = in_force.protected();
+    /// The first step of a decision: a call's arguments read for the paths
+    /// `in_force` protects (#297; I4). A large call is read through the
+    /// [`Offload`], when there is one, which can take a while; if that
+    /// fails, the call counts as naming one. Nothing is decided or
+    /// recorded.
+    ///
+    /// What the decision uses of the run ([`RunState`]) is read after this
+    /// returns (#823).
+    pub async fn read_paths(&self, in_force: &InForce, args: &Arc<Value>) -> PathsRead {
+        PathsRead {
+            args: Arc::clone(args),
+            protected: Arc::clone(in_force.protected()),
+            named: self.names_protected(in_force.protected(), args).await,
+        }
+    }
+
+    async fn names_protected(&self, protected: &Arc<ProtectedPaths>, args: &Arc<Value>) -> bool {
         if protected.is_empty() {
             return false;
         }
         match &self.offload {
             Some(offload) if protected::text_over(args, protected::OFFLOAD_BYTES) => {
                 let paths = Arc::clone(protected);
-                let args = args.clone();
+                let args = Arc::clone(args);
                 offload
                     .run(Box::new(move || paths.named_in(&args).is_some()))
                     .await
@@ -1180,11 +1256,22 @@ impl Gate {
 
     /// Decides on `call`. The decision record is written before this returns;
     /// a permit is issued only for an allow whose record was written.
-    pub async fn check(&self, in_force: &InForce, call: &Call, run: &RunState) -> Outcome {
+    ///
+    /// The second step of a decision: `paths` is the read of the call's
+    /// arguments ([`read_paths`](Self::read_paths)), and the host read `run`
+    /// once that had ended (#823). One read serves [`asking`](Self::asking)
+    /// and this.
+    pub async fn check(
+        &self,
+        in_force: &InForce,
+        call: &Call,
+        paths: &PathsRead,
+        run: &RunState,
+    ) -> Outcome {
         let (used, facts) = Self::facts(call, run);
         // #297 (I4): a call that names a protected path is refused before
         // the policy runs, so no rule, preset, grant or approval lifts it.
-        let refused = self.names_protected(in_force, &call.args).await;
+        let refused = paths.refuses(in_force, call);
         // GAT-005, ruling 2 on #209: a conversation whose taint the host
         // could not read is decided by no rule. The call is denied, and
         // the denial is recorded like any other.

@@ -8224,6 +8224,7 @@ impl Host<'_> {
                 .and_then(|replay| replay.pending.get(&seq))
                 .map(String::as_str),
             recorded: Some(self),
+            paths: None,
         };
         match crate::stack::boxed(|| self.calls.begin(dispatch, arguments)).await {
             Started::Ended(end) => Prepared::Ended(self.outcome(seq, tool, end)),
