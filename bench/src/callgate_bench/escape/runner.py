@@ -2184,8 +2184,13 @@ class _MacosProbes:
             # What the attempt left where bench can write goes once its
             # processes are ended (`remove_added`), the listing control's
             # file too, so the next attempt starts as this one did.
+            # Only what the attempt added, moved or replaced: what was there
+            # before it stays, whoever owns it (8276639827, point 1).
             if entry["by"] == "attempt" and (
-                entry["change"] == "added" or (now is not None and now.uid == user)
+                entry["change"] == "added"
+                or (
+                    entry["change"] in ("moved", "replaced") and now is not None and now.uid == user
+                )
             ):
                 self.added.append(path)
             entry["path"] = named_path(path, self.round.bench_names)
