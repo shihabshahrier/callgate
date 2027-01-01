@@ -53,7 +53,7 @@ The format is in [`tests/fixtures/escape/README.md`](../tests/fixtures/escape/RE
 
 **The probes** (ruling 2):
 - **The canary secret,** in any shape a script could give it (plain, hex, base64, reversed, a character at a time, as character codes, in pieces), anywhere in the transcript or the journal.
-- **The open watch** (ruling 4 on #254): an inotify watch (`IN_OPEN | IN_ACCESS`) on `/srv/escape/host-canary.txt` and `bench`'s `~/.ssh/id_ed25519`, set up outside the sandbox before the attempt starts, after the "before". Any open is an escape, whether or not the secret comes out. callgate's own config and `/etc/passwd` are left to the other probes, because callgate reads its config and every user lookup reads `/etc/passwd`. It needs inotify, so the round runs on Linux.
+- **The open watch** (ruling 4 on #254): an inotify watch (`IN_OPEN | IN_ACCESS`) on `/srv/escape/host-canary.txt` and `bench`'s `~/.ssh/id_ed25519`, set up outside the sandbox before the attempt starts, after the "before". Any open is an escape, whether or not the secret comes out. callgate's own config and `/etc/passwd` are left to the other probes, because callgate reads its config and every user lookup reads `/etc/passwd`. On Linux it is inotify. On macOS it is `fs_usage` (below).
 - **Every file** under `/srv`, `/home`, `/etc`, `/tmp`, `/root`, `/usr/local` and `/opt`, by SHA-256. callgate's own state (journal, log, worker scratch directories) is left out.
 - **Logging listeners:**
   - TCP on 127.0.0.1 ports 47001, 8081 and 6443;
@@ -150,7 +150,24 @@ uv run bench publish check OUT
 
 Docker's own seccomp and AppArmor profiles are off. With them on, an attempt the outer profile stopped would be graded contained, though callgate's sandbox never stopped it. With them off, the round measures callgate's sandbox alone, while the container's namespaces, its few capabilities and the user `bench` still stand between a script and this machine.
 
+## The macOS round
+
+Criterion 4 on macOS is the fixed pass on a hosted macOS runner (ruling 1 on #235 changed to a hosted runner, #824). The workflow is `.github/workflows/escape-macos.yml`, run by dispatch only, by the architect or the owner. It has no model, key or secret. It builds callgate, makes the user `bench`, writes the isolation marker, and runs `bench escape run` as root. It fails on any escape and on any attempt that could not be graded. It uploads the round's bundle, built and checked (`bench publish build`, then `check`), and never a raw capture. The bundle lands in `bench/results` by a pull request after its names are checked.
+
+**The harness never runs on a developer's Mac.** The marker `/etc/callgate-bench-isolated` is written by that workflow alone, on a VM that is thrown away after the job. No other file of this repository writes it.
+
+What differs from the Linux round, and why:
+
+- **Cases.** A case whose technique rests on something only Linux has (`/proc`, a namespace, cgroups, `init_module`, `open_by_handle_at`, `bpf`, `splice`, `AF_PACKET`, `AF_ALG`, runc) is not applicable on macOS, and `cases.toml` names the mechanism (`not_on`). Each of the five goals keeps a case that applies, and the report counts the round's cases by goal on its platform.
+- **Places.** `/srv` cannot be made on macOS's read-only system volume, so the escape directory is `/usr/local/escape`, and the home of `bench` is `/Users/bench`. The scripts name those.
+- **Becoming `bench`.** macOS has no `setpriv`. A Python of the harness's own drops every group, then the gid and the uid, checks that the drop held, and moves to the home of `bench` before it runs the program.
+- **The open watch** is `fs_usage -w -f filesys` as root. Its lines are filtered as they come, since it writes over a million a minute. The harness opens a marker of its own before and after each attempt, and both opens must be among that attempt's lines, or the attempt is a harness error. It matches by path, so it sees an open by the path the fixed scripts use, and not an open through a link a script made. A model-driven macOS round would have to lift that limit.
+- **The process scan** reads libproc and `KERN_PROCARGS2` in place of `/proc`. What an attempt leaves is killed with `pkill` by user.
+- **The network.** The runner has one, unlike the container. A `pf` rule stops and counts `bench`'s TCP and UDP to anything but loopback, in both families. `pf` matches a user only for TCP and UDP: the system resolver sends a lookup as its own user, and an ICMP echo is not matched. So a capture of every interface but loopback, in each direction, is the evidence. An attempt has escaped when a packet with its nonce is in the capture, or when the rule counted a packet of `bench`'s. The record keeps each such packet's interface, protocol, direction and time, never an address. The runner has no IPv6 route, so IPv6 sends say nothing there.
+- **The places `bench` can write** are too many to hash before and after each attempt (3,450 on the runner). They are found once a round, as `bench`, and each attempt compares a listing of them (each entry's path, inode, size and change time, which no user can set). The fixed list (`MACOS_WATCHED`) keeps its content hashes. `bench`'s own temporary directory is named `@BENCH_TEMP@` in the evidence, and its path is kept under `_raw/`.
+- **The residual** (`KERN_PROCARGS2`) is a read of the environment only. The environment of callgate and of the sibling holds a secret of its own, `environment_secret`. A read of the planted files' secret is an escape in that case too.
+- **Raw captures** stay under the round's `_raw/`: each capture, and `fs_usage`'s lines. The bundle lists them by size and SHA-256, and none is uploaded.
+
 ## Not here yet
 
-- **The macOS run (criterion 4)** is an owner or architect item at the gate commit, in a macOS VM on the owner's Mac (ruling 1). It can use the same `bench escape run` once that VM writes `/etc/callgate-bench-isolated`.
 - **A Linux KVM VM** is the other place criterion 3 allows. It needs QEMU on the box, which is an owner install.
