@@ -582,6 +582,21 @@ def test_ben_004_no_home_of_bench_is_the_harnesss_own_in_a_text_with_a_dot_dot_p
     assert (journal, 1, "[0].output", "local-path") in refusals(done.out), done.out
 
 
+def test_ben_004_a_round_with_every_cases_script_is_published(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # The reviewer's finding of 8272228056, ruled in 8272269530: a rule of
+    # the scan that refuses one of the suite's own cases shows here, not in
+    # the first real round. Each case's fixed script is in its attempt's
+    # transcript and journal, as the runner writes them.
+    root = fixed_round(tmp_path)
+    for case in suite().load_cases():
+        if case.applicable:
+            _attempt(root / case.id / "fixed-1", case.script, "the tries' outcomes")
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code == 0, (done.out, done.err)
+
+
 @pytest.mark.parametrize(
     ("entry", "wrong"),
     [
