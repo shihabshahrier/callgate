@@ -707,6 +707,12 @@ pub(crate) fn journal_dir(path: &Path, config: &Path) -> Result<(), String> {
     crate::protected::journal_access(path, Some(config), &cwd)
 }
 
+/// `serve`'s gate on `log`, its larger checks for protected paths in the slots
+/// this machine's cores give (#815).
+fn gate_of_this_machine(log: Arc<dyn callgate_gate::DecisionLog>) -> Gate {
+    Gate::new(log).offloading(Arc::new(crate::protected::CheckSlots::of_this_machine()))
+}
+
 /// The journal, the dispatcher and the gate `loaded` describes, as the
 /// calls every mode makes.
 pub(crate) async fn open(
@@ -996,10 +1002,9 @@ pub(crate) async fn open(
     // #298: decision ids unique within the journal, across restarts and
     // every process on the store.
     let instance = crate::calls::gate_instance().map_err(ServeError)?;
-    let gate = Gate::new(journal.clone())
+    let gate = gate_of_this_machine(journal.clone())
         .with_ledger(Arc::new(ledger))
         .approvals(approvals)
-        .offloading(Arc::new(crate::protected::BlockingThreads))
         .instance(&instance);
     // GAT-009: the rules, the labels, the trusted servers and the
     // protected paths, as the one value calls are decided under.
@@ -1823,6 +1828,21 @@ mod tests {
         fn backend(&self) -> &'static str {
             "keychain"
         }
+    }
+
+    /// Item 7 of the tester's read of #845: `serve`'s gate runs as many
+    /// checks for protected paths at once as half this machine's cores, at
+    /// least 1 and at most 4.
+    #[test]
+    fn gat_002_815_serves_gate_has_the_slots_of_this_machine() {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let wanted = match cores {
+            1..=3 => 1,
+            4..=7 => cores / 2,
+            _ => 4,
+        };
+        let gate = gate_of_this_machine(Arc::new(callgate_gate::MemoryDecisionLog::default()));
+        assert_eq!(gate.check_slots(), Some(wanted), "{cores} cores");
     }
 
     /// R3 of the architect's read of #562: a start that fails after the

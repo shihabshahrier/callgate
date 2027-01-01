@@ -28,6 +28,11 @@
 //!   long word, many short words or short tokens between separators,
 //!   `gate_check_protected_large_{long_word,short_words,separators}`, is
 //!   held to p50 and p99 under 25 ms (#814).
+//! - `gate_check_stopped_at_first` and `gate_check_stopped_at_second` hold
+//!   what the two counts of the check for protected paths stand for: p50 and
+//!   p99 under 1 ms and under 10 ms (#815). `gate_overhead_under_count`
+//!   and `gate_overhead_over_count`, two calls a byte apart whose checks end
+//!   just under the first count and stop at it, are reported with no budget.
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -44,7 +49,9 @@
 //!               | "gate_check_large" | "gate_check_protected_large_long_word"
 //!               | "gate_check_protected_large_short_words"
 //!               | "gate_check_protected_large_separators"
-//!               | "gate_check_protected_large_steps",
+//!               | "gate_check_protected_large_steps"
+//!               | "gate_check_stopped_at_first" | "gate_check_stopped_at_second"
+//!               | "gate_overhead_under_count" | "gate_overhead_over_count",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -156,6 +163,22 @@ pub const BUDGETS: &[Budget] = &[
         baseline: "mock_alone",
         limits: None,
     },
+    // Two calls a byte apart, whose checks for protected paths end just under
+    // the first count and stop at it (#815): reported only.
+    Budget {
+        name: "gate_overhead_under_count",
+        group: "gate_overhead",
+        measured: "calls_call_under_count",
+        baseline: "mock_alone",
+        limits: None,
+    },
+    Budget {
+        name: "gate_overhead_over_count",
+        group: "gate_overhead",
+        measured: "calls_call_over_count",
+        baseline: "mock_alone",
+        limits: None,
+    },
     // JRN-006, criterion 6: the gate's budget holds with telemetry on.
     Budget {
         name: "gate_overhead_telemetry",
@@ -241,6 +264,29 @@ pub const BUDGETS: &[Budget] = &[
         measured: "check_protected_large_steps",
         baseline: "noop",
         limits: None,
+    },
+    // #815, rule 7 in `callgate_gate::protected`: what the check's two
+    // counts stand for in time, on the dearest text and setup tried: 1 ms on
+    // an async thread, and 10 ms in the slot kept for shorter checks.
+    Budget {
+        name: "gate_check_stopped_at_first",
+        group: "gate_check",
+        measured: "stopped_at_first",
+        baseline: "noop",
+        limits: Some(Limits {
+            p50_ms: 1.0,
+            p99_ms: Some(1.0),
+        }),
+    },
+    Budget {
+        name: "gate_check_stopped_at_second",
+        group: "gate_check",
+        measured: "stopped_at_second",
+        baseline: "noop",
+        limits: Some(Limits {
+            p50_ms: 10.0,
+            p99_ms: Some(10.0),
+        }),
     },
 ];
 
@@ -749,6 +795,12 @@ mod tests {
             p50_ms: 1.0,
             p99_ms: Some(5.0),
         });
+        let under = |ms| {
+            Some(Limits {
+                p50_ms: ms,
+                p99_ms: Some(ms),
+            })
+        };
         assert_eq!(
             held,
             [
@@ -773,6 +825,9 @@ mod tests {
                 ("gate_check_protected_large_long_word", large),
                 ("gate_check_protected_large_short_words", large),
                 ("gate_check_protected_large_separators", large),
+                // #815: what the two counts of the path check stand for.
+                ("gate_check_stopped_at_first", under(1.0)),
+                ("gate_check_stopped_at_second", under(10.0)),
             ]
         );
     }
@@ -807,6 +862,40 @@ mod tests {
                 Some(("gate_check", "noop", None)),
                 "{reported}"
             );
+        }
+    }
+
+    /// Row 5 of #815: the time each count of the protected-path check stands
+    /// for is held, and the cases of `gate_overhead` beside it are reported.
+    #[test]
+    fn gat_002_815_the_counts_of_the_path_check_are_held_to_their_times() {
+        let limits = |name: &str| {
+            let budget = BUDGETS.iter().find(|budget| budget.name == name);
+            let budget = budget.unwrap_or_else(|| panic!("no {name}"));
+            (budget.measured, budget.limits)
+        };
+        let under = |ms| {
+            Some(Limits {
+                p50_ms: ms,
+                p99_ms: Some(ms),
+            })
+        };
+        for (name, wanted) in [
+            (
+                "gate_check_stopped_at_first",
+                ("stopped_at_first", under(1.0)),
+            ),
+            (
+                "gate_check_stopped_at_second",
+                ("stopped_at_second", under(10.0)),
+            ),
+            (
+                "gate_overhead_under_count",
+                ("calls_call_under_count", None),
+            ),
+            ("gate_overhead_over_count", ("calls_call_over_count", None)),
+        ] {
+            assert_eq!(limits(name), wanted, "{name}");
         }
     }
 

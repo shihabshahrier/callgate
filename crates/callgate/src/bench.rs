@@ -35,6 +35,8 @@ pub struct Bench {
     parts: Parts,
     passthrough: Passthrough,
     code: CodeMode,
+    /// The paths its gate protects, as `serve` sets them.
+    protected: callgate_gate::ProtectedPaths,
     /// The type checker each script is checked with (#661).
     checks: Arc<crate::typecheck::TypeChecks>,
 }
@@ -61,6 +63,13 @@ impl Bench {
         let limits = resolved.script;
         let outputs = Outputs::from_mb(resolved.output_store_mb);
         let steps = crate::start::Steps::new();
+        // As `open` reads them, and before it makes a file of its own.
+        let (cwd, home) = (
+            std::env::current_dir().unwrap_or_default(),
+            crate::config::home(),
+        );
+        let protected =
+            crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
         let (calls, parts) = open(loaded, Redaction::default(), schema_worker, &steps)
             .await
             .map_err(|error| error.to_string())?;
@@ -94,6 +103,7 @@ impl Bench {
             ),
             calls,
             parts,
+            protected,
             checks,
         })
     }
@@ -109,6 +119,19 @@ impl Bench {
             crate::listing::Lookup::Offered(found, _) => Ok(found),
             _ => Err(format!("`{server}` offers no tool `{tool}`")),
         }
+    }
+
+    /// The units the check of `arguments` for protected paths adds to its
+    /// end (#815), and whether it ends at the first count, on the async
+    /// thread, rather than stop there and be made again in a slot.
+    pub fn path_check(&self, arguments: &Value) -> (u64, bool) {
+        use callgate_gate::protected::{FIRST_COUNT, Units};
+        let whole = Units::up_to(u64::MAX);
+        let named = self.protected.named_within(arguments, &whole);
+        assert_eq!(named, Some(false), "a bench's call names no protected path");
+        let first = Units::up_to(FIRST_COUNT);
+        let ends = self.protected.named_within(arguments, &first).is_some();
+        (whole.done(), ends)
     }
 
     /// One allowed call to `server`'s `tool` through `Calls::call`, in a
@@ -150,7 +173,7 @@ impl Bench {
         let from = CallContext::new().with_conversation(conversation);
         let begun = Instant::now();
         let arguments = Arc::new(arguments);
-        let paths = self.calls.read_paths_here(&arguments);
+        let paths = Some(self.calls.read_paths_here(&arguments));
         let run_id = self.calls.start("direct", &from, None).await;
         let name = format!("{server}.{}", tool.name);
         let dispatch = Dispatch {

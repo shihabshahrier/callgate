@@ -1,0 +1,435 @@
+//! GAT-002 (#815): the check for protected paths counts its own work, and
+//! stops at a count (rule 7). No row here reads a clock: what the count
+//! stands for in time is `gate_check`'s, held by `cargo xtask bench-check`.
+//!
+//! The strings are #814's generator, the differential's corpus of misses
+//! and the fuzz target's seeds, under several setups, since a path's work is
+//! that of its base and its token together.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+// Test code, as this whole file is: said here and at [`strings`] too, since
+// the check of the crate's sources (`gat_003_…`) reads each file alone.
+#[cfg(test)]
+use callgate_testkit::protected_strings;
+use serde_json::{Value, json};
+
+use super::{ADDED, FIRST_COUNT, PASSES, Pass, ProtectedPaths, READ, Units};
+use crate::{ArgumentCheck, PathCheck as _};
+
+/// Every pass, by its number.
+const NAMES: [Pass; PASSES] = [
+    Pass::Text,
+    Pass::Items,
+    Pass::Key,
+    Pass::Word,
+    Pass::Marks,
+    Pass::Found,
+    Pass::MarkedWord,
+    Pass::WordMarks,
+    Pass::Dropped,
+    Pass::Percent,
+    Pass::Json,
+    Pass::Reading,
+    Pass::Controls,
+    Pass::Fold,
+    Pass::FoldMade,
+    Pass::FoldLower,
+    Pass::Lower,
+    Pass::Slashed,
+    Pass::Collapsed,
+    Pass::Case,
+    Pass::Skeleton,
+    Pass::SkeletonMade,
+    Pass::Name,
+    Pass::Link,
+    Pass::HeldLink,
+    Pass::LinkWords,
+    Pass::LinkMarks,
+    Pass::LinkCut,
+    Pass::LinkToken,
+    Pass::EveryToken,
+    Pass::Below,
+    Pass::LinkBase,
+    Pass::LinkPath,
+    Pass::Slashes,
+    Pass::Lexical,
+    Pass::Url,
+    Pass::UrlParts,
+    Pass::DirName,
+    Pass::Escape,
+    Pass::DirPath,
+    Pass::Walk,
+    Pass::WalkParts,
+    Pass::WalkDir,
+    Pass::DirCuts,
+    Pass::DirToken,
+    Pass::Source,
+    Pass::SourceForm,
+    Pass::DirBase,
+    Pass::Under,
+];
+
+/// `/` and a path of `len` bytes in names of 50.
+fn long(len: usize) -> String {
+    let mut path = String::new();
+    while path.len() < len {
+        path.push('/');
+        path.push_str(&"d".repeat(49));
+    }
+    path
+}
+
+/// The paths of the rows, by name: a short setup as the differential's, a
+/// long working directory, a long home, several working directories, two from
+/// which every word or every form is read, and many protected files and
+/// directories.
+fn setups() -> Vec<(&'static str, ProtectedPaths)> {
+    let files = || (0..3).map(|i| format!("/p/{}", ["callgate.toml", "journal.db", "x.key"][i]));
+    let dirs = || ["/p/state".to_owned(), "/p/secrets".to_owned()];
+    let home = || Some("/home/u".to_owned());
+    vec![
+        (
+            "short",
+            ProtectedPaths::new(files(), dirs(), "/p".to_owned(), home()),
+        ),
+        (
+            "a long working directory",
+            ProtectedPaths::new(files(), dirs(), long(4000), home()),
+        ),
+        (
+            "a long home",
+            ProtectedPaths::new(files(), dirs(), "/p".to_owned(), Some(long(4000))),
+        ),
+        (
+            "several working directories",
+            ProtectedPaths::new(files(), dirs(), "/p".to_owned(), home())
+                .working_in((0..8).map(|i| format!("{}/w{i}", long(500)))),
+        ),
+        (
+            "a working directory inside a protected one",
+            ProtectedPaths::new(files(), dirs(), "/p/state/w".to_owned(), home()),
+        ),
+        (
+            "a working directory with a percent sign",
+            ProtectedPaths::new(files(), dirs(), "/w%".to_owned(), home()),
+        ),
+        (
+            "many protected files and directories",
+            ProtectedPaths::new(
+                (0..64).map(|i| format!("/p/file-{i}.toml")),
+                (0..64).map(|i| format!("/p/dir-{i}/state")),
+                "/p".to_owned(),
+                home(),
+            ),
+        ),
+    ]
+}
+
+/// The generator's first batch, the corpus of misses, the fuzz target's
+/// seeds, and one in fifty of them repeated, so some take long.
+#[cfg(test)]
+fn strings() -> Vec<String> {
+    let mut strings = protected_strings::corpus();
+    strings.extend(protected_strings::generated(protected_strings::BATCH));
+    strings.extend(protected_strings::seeds());
+    let repeated: Vec<String> = strings
+        .iter()
+        .step_by(50)
+        .map(|text| text.repeat(16))
+        .collect();
+    strings.extend(repeated);
+    // Forms longer than their text, and letters whose lower case depends on
+    // those around them, each under several setups.
+    for text in ["\u{bd}", "\u{bd} A", "\u{3a3}", "\u{391}\u{3a3}\u{301} "] {
+        strings.extend([20, 21, 22, 23, 24, 25, 26].map(|times| text.repeat(times)));
+    }
+    strings
+}
+
+/// `check` on each setup with its share of the strings, each string under
+/// one; every mistake it returns, at most ten named.
+fn over_the_strings(check: impl Fn(&ProtectedPaths, &Value) -> Option<String>) {
+    let strings = strings();
+    let setups = setups();
+    let mut wrong = Vec::new();
+    for (at, (setup, paths)) in setups.iter().enumerate() {
+        for text in strings.iter().skip(at).step_by(setups.len()) {
+            if let Some(mistake) = check(paths, &json!(text)) {
+                let text: String = text.chars().take(60).collect();
+                wrong.push(format!("{setup}: {text:?}: {mistake}"));
+            }
+        }
+    }
+    let first: Vec<&String> = wrong.iter().take(10).collect();
+    assert!(wrong.is_empty(), "{} wrong, first {first:#?}", wrong.len());
+}
+
+/// The units of a whole check of `args`, and its answer.
+fn whole(paths: &ProtectedPaths, args: &Value) -> (u64, bool) {
+    let units = Units::up_to(u64::MAX);
+    let named = paths
+        .named_within(args, &units)
+        .expect("a check with no count to stop at ends");
+    (units.done(), named)
+}
+
+/// What the passes read and added since the last call, by pass.
+fn taken() -> ([u64; PASSES], [u64; PASSES]) {
+    (
+        READ.with(|read| read.replace([0; PASSES])),
+        ADDED.with(|added| added.replace([0; PASSES])),
+    )
+}
+
+/// Row 2: under any count a check gives the whole check's answer, or says
+/// that it stopped. One unit less than the whole check's stops it.
+#[test]
+fn gat_002_815_a_check_that_stops_has_no_answer() {
+    over_the_strings(|paths, args| {
+        let (done, named) = whole(paths, args);
+        for count in [0, done / 3, done.saturating_sub(1), done] {
+            let units = Units::up_to(count);
+            let answer = paths.named_within(args, &units);
+            let wanted = (count >= done).then_some(named);
+            if answer != wanted {
+                return Some(format!("{answer:?} at {count} of {done} units"));
+            }
+        }
+        (done == 0).then(|| "no unit counted".to_owned())
+    });
+}
+
+/// Row 3: every step adds at least a unit for each byte it reads, a path
+/// its base and its token together. Each step that adds units is a pass of
+/// its own, so none is covered by another's. The bytes are recorded where
+/// they are read, apart from the units.
+#[test]
+fn gat_002_815_every_pass_adds_what_it_reads() {
+    let every = std::cell::Cell::new([0; PASSES]);
+    over_the_strings(|paths, args| {
+        taken();
+        // In an object and an array, whose entries are counted too.
+        let (done, _) = whole(paths, &json!({"text": [args]}));
+        let (read, added) = taken();
+        let mut all = every.get();
+        for (sum, bytes) in all.iter_mut().zip(read) {
+            *sum += bytes;
+        }
+        every.set(all);
+        let uncounted: Vec<String> = NAMES
+            .iter()
+            .filter(|&&pass| added[pass as usize] < read[pass as usize])
+            .map(|&pass| {
+                let (added, read) = (added[pass as usize], read[pass as usize]);
+                format!("{pass:?} read {read} bytes for {added} units")
+            })
+            .collect();
+        let sum: u64 = added.iter().sum();
+        if !uncounted.is_empty() {
+            return Some(uncounted.join(", "));
+        }
+        (sum != done).then(|| format!("{sum} units added, {done} counted"))
+    });
+    let unread: Vec<&Pass> = NAMES
+        .iter()
+        .filter(|&&pass| every.get()[pass as usize] == 0)
+        .collect();
+    assert!(unread.is_empty(), "no string reached {unread:?}");
+}
+
+/// A step that lower-cases text outside ASCII goes character by character,
+/// as NFKC does, and adds the same 8 units a byte; over the normalized form
+/// it is that form's bytes.
+#[test]
+fn gat_002_815_lower_casing_adds_what_it_takes() {
+    let (_, paths) = setups().swap_remove(0);
+    for text in [
+        "\u{c9}",
+        "\u{3a3}",
+        "\u{391}\u{3a3}\u{301} ",
+        "\u{bd}\u{c9}",
+    ] {
+        taken();
+        let (_, named) = whole(&paths, &json!(text.repeat(100)));
+        assert!(!named, "{text:?}");
+        let (read, added) = taken();
+        for pass in [Pass::Lower, Pass::FoldLower] {
+            let (read, added) = (read[pass as usize], added[pass as usize]);
+            assert!(read > 0, "{text:?}: {pass:?} read nothing");
+            assert!(
+                added >= 8 * read,
+                "{text:?}: {pass:?} read {read} bytes for {added} units"
+            );
+        }
+    }
+}
+
+/// A preview reads a script's sites one after another. Together they hold
+/// the thread for one first count, not for one each: then it is given back,
+/// once, and the site that did not fit is read from its start. None of these
+/// takes a slot, since each ends under a count of its own.
+#[cfg(test)]
+#[tokio::test]
+async fn gat_002_815_a_previews_sites_hold_the_thread_for_one_count() {
+    /// The units added before each time the thread is given back, by a host
+    /// with no slot to give.
+    #[derive(Default)]
+    struct Held(std::sync::Mutex<Vec<u64>>);
+
+    impl Held {
+        fn note(&self) {
+            let units = taken().1.iter().sum();
+            self.0.lock().expect("the units").push(units);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Offload for Held {
+        async fn run(&self, _: &str, _: Arc<dyn crate::PathCheck>) -> Option<bool> {
+            panic!("a site under the first count took a slot");
+        }
+
+        async fn give_back(&self) {
+            self.note();
+        }
+    }
+
+    let (_, paths) = setups().swap_remove(0);
+    let text = json!({"text": "abc def ".repeat(500)});
+    let (one, _) = whole(&paths, &text);
+    assert!(one * 2 < FIRST_COUNT, "{one} units a site");
+    let policy = callgate_policy::Policy::new(Vec::new()).expect("a policy");
+    let in_force = crate::InForce::of(policy).protecting(paths);
+    let held = Arc::new(Held::default());
+    let gate = crate::Gate::new(Arc::new(crate::MemoryDecisionLog::new())).offloading(held.clone());
+    let site = crate::Call::new("svc.ping", text);
+    let unknowns = crate::Unknowns::default();
+    let many = usize::try_from(3 * FIRST_COUNT / one).expect("a small number");
+    taken();
+    let read = gate
+        .read_sites(&in_force, &vec![(&site, &unknowns); many], "")
+        .await;
+    held.note();
+    assert_eq!(read.len(), many);
+    let held = held.0.lock().expect("the units");
+    assert!(
+        held.iter().all(|units| *units <= FIRST_COUNT),
+        "units each time the thread was held: {held:?}"
+    );
+    // Nor is it given back for every site.
+    assert!(held.len() <= 5, "{held:?} for {many} sites");
+}
+
+/// Row 4: a check that stopped read no more bytes than its count.
+#[test]
+fn gat_002_815_a_stopped_check_read_no_more_than_its_count() {
+    over_the_strings(|paths, args| {
+        let (done, _) = whole(paths, args);
+        let count = done / 3;
+        taken();
+        let units = Units::up_to(count);
+        let answer = paths.named_within(args, &units);
+        let (read, _) = taken();
+        let read: u64 = read.iter().sum();
+        if answer.is_some() {
+            return Some(format!("{answer:?} at {count} of {done} units"));
+        }
+        (read > count || units.done() > count)
+            .then(|| format!("{read} bytes and {} units at {count}", units.done()))
+    });
+}
+
+/// The count runs over the whole call: many short strings, as values, as
+/// keys and at a depth, stop where one long string of their work does, and
+/// strings with nothing in them are counted too.
+#[test]
+fn gat_002_815_the_count_runs_over_the_whole_call() {
+    let (_, paths) = setups().swap_remove(0);
+    let (one, _) = whole(&paths, &json!("abc def"));
+    let many = usize::try_from(FIRST_COUNT / one.max(1) + 1).expect("a small number");
+    let keys: serde_json::Map<String, Value> =
+        (0..many).map(|i| (format!("{i:07}"), json!(1))).collect();
+    let empty = usize::try_from(FIRST_COUNT).expect("a small number") + 1;
+    for (what, args) in [
+        ("values", json!(vec!["abc def"; many.min(1 << 20)])),
+        ("keys", Value::Object(keys)),
+        (
+            "values in objects",
+            json!(vec![json!({"k": ["abc def"]}); many.min(1 << 20)]),
+        ),
+        ("empty strings", json!(vec![""; empty])),
+        ("numbers", json!(vec![7; empty])),
+    ] {
+        let units = Units::up_to(FIRST_COUNT);
+        assert_eq!(paths.named_within(&args, &units), None, "{what}");
+        assert!(units.done() <= FIRST_COUNT, "{what}: {}", units.done());
+    }
+}
+
+/// A path's units are those of the path as it is read: the same text takes
+/// more under a longer base, once for each base, and under more protected
+/// names. From inside a protected directory a path of the text is a protected
+/// one, so that check ends at it, and its units say nothing of the others'.
+#[test]
+fn gat_002_815_the_units_follow_the_setup() {
+    let setups = setups();
+    let text = json!("100% a/b,c/../d ~/e% dev/x;y=proc/z");
+    let units: Vec<(&str, (u64, bool))> = setups
+        .iter()
+        .map(|(setup, paths)| (*setup, whole(paths, &text)))
+        .collect();
+    let (_, (short, _)) = units[0];
+    for (setup, (done, named)) in &units {
+        let inside = *setup == "a working directory inside a protected one";
+        assert_eq!(*named, inside, "{setup}, of {units:?}");
+        assert!(
+            inside || *setup == "short" || *done > short,
+            "{setup}: {done}, of {units:?}"
+        );
+    }
+}
+
+/// Row 9, the gate's half: a check whose call is gone stops at its next
+/// step, with no answer.
+#[test]
+fn gat_002_815_a_check_whose_call_is_gone_stops() {
+    let (_, paths) = setups().swap_remove(0);
+    let args = json!({"path": "/p/callgate.toml"});
+    for gone in [false, true] {
+        let ended = AtomicBool::new(gone);
+        let units = Units::up_to(u64::MAX).until(&ended);
+        let wanted = (!gone).then_some(true);
+        assert_eq!(paths.named_within(&args, &units), wanted, "gone: {gone}");
+    }
+}
+
+/// Row 6: in a slot the check gives the answer it gives on the async
+/// thread, or stops at its second count; to its end it always answers.
+#[test]
+fn gat_002_815_a_check_in_a_slot_gives_the_same_answer() {
+    let shared: Vec<(Arc<ProtectedPaths>, &str)> = setups()
+        .into_iter()
+        .map(|(setup, paths)| (Arc::new(paths), setup))
+        .collect();
+    let mut wrong = Vec::new();
+    let mut stopped = 0;
+    for (at, text) in strings().iter().enumerate() {
+        let (paths, setup) = &shared[at % shared.len()];
+        let args = Arc::new(json!({"text": text}));
+        let named = paths.named_in(&args).is_some();
+        let check = ArgumentCheck {
+            protected: Arc::clone(paths),
+            args,
+        };
+        let here = AtomicBool::new(false);
+        let (second, end) = (check.to_second_count(&here), check.to_its_end(&here));
+        stopped += usize::from(second.is_none());
+        if second.is_some_and(|answer| answer != named) || end != Some(named) {
+            wrong.push(format!("{setup}: {text:?}: {named}, {second:?}, {end:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {}", wrong.len(), wrong[0]);
+    assert!(stopped > 0, "no string passed the second count");
+}

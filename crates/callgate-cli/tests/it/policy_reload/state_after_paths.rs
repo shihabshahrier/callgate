@@ -306,3 +306,44 @@ async fn app_001_a_call_of_an_approved_plans_run_has_its_paths_checked_once() {
     assert_eq!(setup.received("send"), 1, "{answer}");
     assert!(!held.exists(), "the arguments were read again");
 }
+
+/// Row 11 of #815: a plan's preview reads a site's known arguments for
+/// protected paths, in a slot when they take more than the first count, and
+/// then the taint the site is decided with (#823). A label the conversation
+/// gains meanwhile denies the site, so the script never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_label_gained_during_a_sites_path_check_is_previewed_with() {
+    let setup = Setup::new();
+    let stage = Stage::new(&setup, "path_checking");
+    let conf = setup.asking(
+        "5m",
+        policy(&[
+            &label("svc.read", "untrusted"),
+            &label("svc.send", "egress"),
+            &rule_when(
+                "no-egress",
+                r#"conv.seen("untrusted") && "egress" in tool.sinks"#,
+                "deny",
+            ),
+        ]),
+    );
+    let serve = setup.serve_with(&conf, &[stage.env()]).await;
+    serve.sandbox().await;
+    // The argument is written out, so the preview knows it.
+    let pad = "x".repeat(40_000);
+    let run = serve.script(&format!("print(svc.send(n={N}, pad='{pad}'))\n"));
+    stage.held().await;
+    let (_, read) = serve.call("script", "svc.read").await;
+    assert_eq!(refused(&read), None, "{read}");
+    stage.put("release");
+    let answer = run.await.expect("the script");
+    serve.stop().await;
+
+    assert_eq!(setup.received("send"), 0, "{answer}");
+    let calls = setup.records(&["call"]).await;
+    let sent = |call: &Value| call["arguments"]["n"] == json!(N);
+    assert!(
+        !calls.iter().any(|(_, _, call)| sent(call)),
+        "the script ran: {answer}"
+    );
+}
