@@ -1935,6 +1935,65 @@ async fn dx_001_853_a_closed_stdout_ends_serve_while_a_server_a_request_started_
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_853_a_session_that_ends_during_the_exit_does_not_change_its_status() {
+    // Rule 4 of #853: the exit of a failed write gives the status, also when
+    // `main` comes to its own end meanwhile. One write to the closed stderr
+    // fails on a thread of its own (the write race, one stream), and its exit
+    // waits 2 s for another write, which does not come. In that time the
+    // client closes stdin, so the session ends and `main` would return 0. No
+    // server is started.
+    use tokio::io::AsyncWriteExt as _;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let (_svc, table) = waiting_for_the_mock(dir.path());
+    keyed_passthrough(dir.path(), &table);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let mut child = command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_EXIT_RECORD", dir.path().join(EXIT_RECORD))
+        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("go"))
+        .env("CALLGATE_TEST_WRITE_RACE", "stderr")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(writer))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let mut stdin = child.stdin.take().expect("stdin");
+    for message in calling("svc__ping", json!({})).iter().take(2) {
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write a message");
+    }
+    std::fs::write(dir.path().join("go"), b"").expect("the go");
+    let began = Instant::now();
+    while !exit_record(dir.path())
+        .iter()
+        .any(|line| line == "failed stderr")
+    {
+        assert!(
+            began.elapsed() < Duration::from_secs(60),
+            "no write failed: {:#?}",
+            exit_record(dir.path())
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(90), child.wait())
+        .await
+        .expect("serve did not end within 90 s (a hang bound)")
+        .expect("wait");
+    let record = exit_record(dir.path());
+    assert_eq!(status.code(), Some(141), "{record:#?}");
+    assert!(record.iter().any(|line| line == "exit"), "{record:#?}");
+}
+
 #[rstest::rstest]
 #[case::one_stream(&["stderr", "stderr"])]
 #[case::both_streams(&["stdout", "stderr"])]

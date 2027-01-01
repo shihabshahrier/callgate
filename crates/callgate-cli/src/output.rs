@@ -225,6 +225,29 @@ mod tests {
     }
 
     #[test]
+    fn dx_001_853_a_step_of_the_exit_is_waited_for_within_its_limit_only() {
+        // Rule 3 of #853: a stop that never ends holds the exit to its
+        // limit, and one that ends is waited for no longer than it takes.
+        let (_never, held) = mpsc::channel::<()>();
+        let limit = Duration::from_millis(100);
+        let began = std::time::Instant::now();
+        within(limit, move || {
+            let _ = held.recv_timeout(Duration::from_secs(20));
+        });
+        let took = began.elapsed();
+        assert!(took >= limit, "the step was given up after {took:?}");
+        assert!(took < Duration::from_secs(10), "no limit held: {took:?}");
+        let began = std::time::Instant::now();
+        let (ran, seen) = mpsc::channel();
+        within(Duration::from_secs(20), move || {
+            let _ = ran.send(());
+        });
+        assert!(seen.try_recv().is_ok(), "the step was not waited for");
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(10), "waited past the step's end");
+    }
+
+    #[test]
     fn dx_001_853_the_exit_is_entered_once() {
         // Row e of #853: of callers at the same moment, from threads of
         // their own, one enters the exit; every later call does not.
