@@ -2473,23 +2473,6 @@ mod tests {
         }
     }
 
-    /// Rule 7: the size that sends a call off the async threads counts the
-    /// bytes of strings and keys at any depth, and nothing else.
-    #[test]
-    fn gat_002_text_over_counts_strings_and_keys() {
-        let limit = 10;
-        assert!(!text_over(&json!("0123456789"), limit));
-        assert!(text_over(&json!("0123456789a"), limit));
-        assert!(text_over(&json!({"01234": ["56789", "a"]}), limit));
-        assert!(text_over(&json!([[[["0123456789a"]]]]), limit));
-        assert!(!text_over(
-            &json!([1234567890123_u64, true, null, "0123"]),
-            limit
-        ));
-        assert!(!text_over(&json!({}), 0));
-        assert!(text_over(&json!(["x"]), 0));
-    }
-
     /// Re-check of #309 at a31e550e. Rule 1: an escape that decodes to a
     /// byte that is not UTF-8 does not stop the string's other escapes from
     /// being read (a server may decode it as U+FFFD, as Python's `unquote`

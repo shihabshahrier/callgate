@@ -1676,6 +1676,9 @@ mod tests {
         );
     }
 
+    /// A text whose check goes to the offload: 1 MiB.
+    const LARGE: usize = 1 << 20;
+
     /// #297, rule 7 (ruling on #309): a call whose strings hold over 1 MiB
     /// is checked for protected paths through the host's offload, a small
     /// one is not, and a large call whose check could not run is refused.
@@ -1711,13 +1714,15 @@ mod tests {
                 None,
             )
         };
-        let large = "x".repeat(protected::OFFLOAD_BYTES);
+        let large = "x".repeat(LARGE);
+        // The large text is read before the path, so the check does not end
+        // at the name before it comes to it.
         let calls = [
             (json!({"path": "/p/notes.txt"}), false, false),
             (json!({"path": "/p/callgate.toml"}), false, true),
-            (json!({"path": "/p/notes.txt", "body": large}), true, false),
+            (json!({"path": "/p/notes.txt", "text": large}), true, false),
             (
-                json!({"path": "/p/callgate.toml", "body": large}),
+                json!({"path": "/p/callgate.toml", "text": large}),
                 true,
                 true,
             ),
@@ -1838,7 +1843,7 @@ mod tests {
             let outcome = gate.check(&in_force, &call, &read, &run).await;
             assert_eq!(matches!(outcome, Outcome::Allowed(_)), allowed, "{path}");
         }
-        let large = json!({"path": "/p/notes.txt", "body": "x".repeat(protected::OFFLOAD_BYTES)});
+        let large = json!({"path": "/p/notes.txt", "text": "x".repeat(LARGE)});
         assert!(gate.read_paths_here(&in_force, &Arc::new(large)).is_none());
     }
 

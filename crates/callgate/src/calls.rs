@@ -8820,7 +8820,7 @@ mod tests {
             }
         }
 
-        let large = "x".repeat(callgate_gate::protected::OFFLOAD_BYTES);
+        let large = "x".repeat(1 << 20);
         for (arguments, reads) in [(json!({}), 1), (json!({"pad": large}), 2)] {
             let store = Arc::new(Counted::default());
             let (mut calls, named) = seeded(&store, "chat-d1").await;
