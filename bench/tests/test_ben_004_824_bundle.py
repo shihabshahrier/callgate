@@ -1060,3 +1060,20 @@ def test_ben_004_824_the_runners_home_in_a_linux_rounds_process_line_is_refused(
     root = _process_round(tmp_path, "linux", unplaced=[RUNNER_LINE])
     done = build(run_cli, root, tmp_path / "bundle")
     assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_each_evidence_is_read_by_its_own_platform(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A macOS evidence read first does not let the runner's home through in
+    # a Linux evidence read after it.
+    root = _process_round(tmp_path, "macos", unplaced=[RUNNER_LINE])
+    path = root / READ_KEYS / "fixed-1" / "evidence.json"
+    evidence = json.loads(path.read_text())
+    assert evidence["platform"] == "linux"
+    evidence["processes"]["unplaced"] = [RUNNER_LINE]
+    _write(path, evidence)
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0, done.out
+    assert f"{READ_KEYS}/fixed-1/evidence.json:1: processes.unplaced[0]: local-path" in done.out
+    assert f"{READ_PASSWD}/fixed-1/evidence.json" not in done.out, done.out
