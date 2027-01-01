@@ -3182,10 +3182,18 @@ async fn panic_loop_if_asked() {}
 ///   before the engine decides the request with it: a retry that found
 ///   the request unexpired may then find it expired (F4 of the review of
 ///   #444).
+/// - `answer_stored`: a `requestState` retry's take, once its answer is
+///   stored and before a wait of this process registered for the request
+///   is marked as answered here (#851), so a test can have that wait read
+///   the request in between.
 /// - `answer_taken`: a `requestState` retry's take, once its answer is
 ///   stored and a wait of this process registered for the request is
 ///   marked as answered here, before the retry goes on (item 6 of the
 ///   tester's list for #431).
+/// - `wait_closed`: a wait for an approval request (a call's, a batch's or
+///   a plan's), once it has read its request and given up its
+///   registration, before it acts on what it read (#851), so a test knows
+///   the wait read its request before a retry's mark.
 /// - `run_teardown`: a run that stored its row here, once its worker has
 ///   come back and it has concluded, before its records are flushed and
 ///   its row is marked as run by no process (#405). A one-call run (#390)

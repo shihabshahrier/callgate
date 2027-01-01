@@ -26,7 +26,7 @@
 //!   run's call answers from the request it asked the first time
 //!   ([`Ask::resume`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -322,19 +322,29 @@ pub(crate) struct Approver {
     /// The resume key ring, `callgate.resume-key`, which signs the
     /// `requestState` that resumes a suspended run (Q3 on #280).
     resume_keys: Option<Arc<KeyRing>>,
-    /// The waits in progress, by request: an answer taken in this process
-    /// wakes its wait at once.
-    waiting: Mutex<HashMap<String, Arc<Notify>>>,
-    /// The waits whose answer was taken in this process (APP-001): a plan
-    /// answered through the `mcp` channel elsewhere belongs to the retry
-    /// that carried the answer, which runs its script on its own `serve`.
-    answered_here: Mutex<HashSet<String>>,
+    /// The waits in progress, by request, each with whether an answer was
+    /// taken in this process while it was registered and the stores of an
+    /// answer in flight here (#851), under one lock. An answer taken here
+    /// wakes its wait at once. A plan answered through the `mcp` channel
+    /// elsewhere belongs to the retry that carried the answer, which runs
+    /// its script on its own `serve` (APP-001).
+    waiting: Arc<Mutex<HashMap<String, WaitEntry>>>,
     /// The `sent_out` stage in this process, for unit tests: when set, a
     /// request's call, batch or plan, once its request has gone out and
     /// before its wait reads it, notifies the first and waits for the
     /// second (S3 of the review of #431's fix).
     #[cfg(test)]
     pub(crate) sent_out_stage: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// The `answer_stored` stage in this process, for unit tests (#851):
+    /// when set, a retry whose answer was stored, before it marks the
+    /// answer as taken here, notifies the first and waits for the second.
+    #[cfg(test)]
+    pub(crate) answer_stored_stage: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// The `answer_judging` stage in this process, for unit tests (#851):
+    /// when set, a retry whose answer was judged, before its store starts,
+    /// notifies the first and waits for the second.
+    #[cfg(test)]
+    pub(crate) answer_judging_stage: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 /// Whether a wait that has an answer goes on with it here: its run was
@@ -374,10 +384,13 @@ impl Approver {
             callback: None,
             mcp: None,
             resume_keys: None,
-            waiting: Mutex::new(HashMap::new()),
-            answered_here: Mutex::new(HashSet::new()),
+            waiting: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             sent_out_stage: Mutex::new(None),
+            #[cfg(test)]
+            answer_stored_stage: Mutex::new(None),
+            #[cfg(test)]
+            answer_judging_stage: Mutex::new(None),
         }
     }
 
@@ -397,6 +410,24 @@ impl Approver {
                 release.notified().await;
             }
         }
+    }
+
+    /// The test stages of a store of an answer in this process (#851),
+    /// read before the store's task starts.
+    pub(crate) fn store_stages(&self) -> StoreStages {
+        StoreStages {
+            #[cfg(test)]
+            judging: lock(&self.answer_judging_stage).clone(),
+            #[cfg(test)]
+            stored: lock(&self.answer_stored_stage).clone(),
+        }
+    }
+
+    /// Whether a wait for request `approval_id` is registered in this
+    /// process, for #851's rows.
+    #[cfg(test)]
+    pub(crate) fn waits_for(&self, approval_id: &str) -> bool {
+        lock(&self.waiting).contains_key(approval_id)
     }
 
     /// Asks clients that can answer too (`mcp` in `channels`).
@@ -450,16 +481,52 @@ impl Approver {
     }
 
     /// Wakes the wait for request `approval_id`, once an answer to it was
-    /// stored in this process. A wait that is registered takes it, even one
-    /// that has just found its short wait over
+    /// stored in this process through a channel whose store and this call
+    /// run in one task (the local callback). A wait that is registered
+    /// takes it, even one that has just found its short wait over
     /// ([`waited_here`](Self::waited_here)); a wait registers before its
     /// request goes out ([`register`](Self::register)), so an answer finds
     /// a wait that is there or one that has given up (#431).
+    ///
+    /// A retry's answer on `mcp` is announced to the wait before its store
+    /// starts instead ([`storing`](Self::storing), #851). The order that
+    /// holds: while a store is in flight here, the wait keeps its
+    /// registration, so whatever the order of the store, its mark and the
+    /// wait's reads, an answer this process stored ends the wait as
+    /// answered here, and one another process stored ends it as elsewhere.
     pub(crate) fn answered(&self, approval_id: &str) {
-        let waiting = lock(&self.waiting);
-        if let Some(woken) = waiting.get(approval_id) {
-            lock(&self.answered_here).insert(approval_id.to_owned());
-            woken.notify_one();
+        let mut waiting = lock(&self.waiting);
+        if let Some(entry) = waiting.get_mut(approval_id) {
+            entry.answered = true;
+            entry.woken.notify_one();
+        }
+    }
+
+    /// Announces a store of an answer to request `approval_id` about to
+    /// start in this process (#851, rule 1). When this process's wait for
+    /// the request is registered, the store is counted on that wait's entry,
+    /// and the wait does not close while it is in flight
+    /// ([`Registered::close`]). A store for a request cannot start before
+    /// its wait is registered: the wait registers before its request goes
+    /// out (`register` before `send_out` in all three askers), and a store
+    /// needs an answer to a request that went out.
+    ///
+    /// The guard ends once: [`Storing::stored`] marks the wait it counted
+    /// on as answered here, [`Storing::refused`] marks nothing, and a guard
+    /// dropped with neither (a panic in the store, or the runtime ending)
+    /// drops its count and marks nothing. The store and its end run in a
+    /// task of their own, which the retry awaits, so a retry dropped in the
+    /// middle of its store does not leave the store without its end.
+    pub(crate) fn storing(&self, approval_id: &str) -> Storing {
+        let counted = lock(&self.waiting).get_mut(approval_id).map(|entry| {
+            entry.storing += 1;
+            entry.woken.clone()
+        });
+        Storing {
+            waiting: self.waiting.clone(),
+            approval_id: approval_id.to_owned(),
+            counted,
+            ended: false,
         }
     }
 
@@ -469,7 +536,15 @@ impl Approver {
     /// guard is closed or dropped.
     fn register(&self, approval_id: &str) -> Registered<'_> {
         let woken = Arc::new(Notify::new());
-        lock(&self.waiting).insert(approval_id.to_owned(), woken.clone());
+        lock(&self.waiting).insert(
+            approval_id.to_owned(),
+            WaitEntry {
+                woken: woken.clone(),
+                answered: false,
+                storing: 0,
+                settled: Arc::new(Notify::new()),
+            },
+        );
         Registered {
             approver: self,
             approval_id: approval_id.to_owned(),
@@ -945,12 +1020,30 @@ impl Approver {
     ) -> (WaitEnd, bool) {
         let until = live.map(|live| live.until);
         let mut end = self.wait(registered, live, until).await;
-        let here = registered.close();
-        if here && matches!(end, WaitEnd::ShortWaitOver) {
-            // The answer was stored before `answered` marked it, so this
-            // read finds the request decided.
+        // Once no store of an answer to the request is in flight here
+        // (#851), or past the close's bound with one still in flight.
+        let closed = registered.close().await;
+        // The test stage `wait_closed` (#851): the wait has read its
+        // request and given up its registration.
+        crate::script::hold_if_asked("wait_closed").await;
+        if closed != Closed::NotHere && matches!(end, WaitEnd::ShortWaitOver) {
+            // An answer stored here, or a store here still in flight, after
+            // the wait's last read: this read finds the request as it is.
             end = self.wait(registered, live, Some(Instant::now())).await;
         }
+        // A store here still in flight past the bound: its outcome is not
+        // known, and the request's is. Decided on `mcp`, the wait takes it
+        // as answered here: the plan is still claimed before anything runs
+        // (`claim_plan`), so it runs once, and only approved. If the same
+        // answer also reached another `serve`, the first claim runs the plan
+        // and the other's client gets `approval_decided` (#851).
+        let here = match closed {
+            Closed::Here => true,
+            Closed::NotHere => false,
+            Closed::InFlight => {
+                matches!(&end, WaitEnd::Decided(row) if row.channel.as_deref() == Some("mcp"))
+            }
+        };
         if matches!(end, WaitEnd::ShortWaitOver) {
             // Given up for good: no answer reaches this wait now. The mark
             // comes before the stage, so a retry held behind it is bounded.
@@ -1660,26 +1753,192 @@ struct Registered<'a> {
 }
 
 impl Registered<'_> {
-    /// Gives the wait up: whether an answer was taken in this process
-    /// while it was registered. Only this wait's own entry goes; a later
-    /// wait for the same request keeps its own.
-    fn close(&self) -> bool {
-        let mut waiting = lock(&self.approver.waiting);
-        let own = waiting
-            .get(&self.approval_id)
-            .is_some_and(|woken| Arc::ptr_eq(woken, &self.woken));
-        if !own {
-            return false;
+    /// Gives the wait up once no store of an answer to its request is in
+    /// flight in this process (#851, rules 1 and 3): whether an answer was
+    /// taken here while it was registered. A store in flight is waited for
+    /// until it ends, at most `suspending_wait`, one deadline for the whole
+    /// close; past it, [`Closed::InFlight`]. No lock is held across the
+    /// wait. Only this wait's own entry goes; a later wait for the same
+    /// request keeps its own.
+    async fn close(&self) -> Closed {
+        let deadline = tokio::time::Instant::now() + self.approver.suspending_wait();
+        loop {
+            let settled = {
+                let mut waiting = lock(&self.approver.waiting);
+                let Some(entry) = waiting
+                    .get(&self.approval_id)
+                    .filter(|entry| Arc::ptr_eq(&entry.woken, &self.woken))
+                else {
+                    return Closed::NotHere;
+                };
+                if entry.storing == 0 || tokio::time::Instant::now() >= deadline {
+                    let closed = if entry.answered {
+                        Closed::Here
+                    } else if entry.storing > 0 {
+                        Closed::InFlight
+                    } else {
+                        Closed::NotHere
+                    };
+                    waiting.remove(&self.approval_id);
+                    return closed;
+                }
+                entry.settled.clone()
+            };
+            // A store's end calls `notify_one` under the lock, which keeps a
+            // permit when nobody waits yet: an end between the read above
+            // and this wait wakes it at once, so none is missed.
+            let _ = tokio::time::timeout_at(deadline, settled.notified()).await;
         }
-        waiting.remove(&self.approval_id);
-        drop(waiting);
-        lock(&self.approver.answered_here).remove(&self.approval_id)
     }
 }
 
 impl Drop for Registered<'_> {
+    /// A wait dropped unfinished goes at once, whatever is in flight, and
+    /// its entry with it: it leaves no answer marked as its own (#851,
+    /// rule 2), and a store's end that counted on it finds no entry.
     fn drop(&mut self) {
-        self.close();
+        let mut waiting = lock(&self.approver.waiting);
+        if waiting
+            .get(&self.approval_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.woken, &self.woken))
+        {
+            waiting.remove(&self.approval_id);
+        }
+    }
+}
+
+/// What a wait's close found (#851): an answer taken in this process while
+/// it was registered, none, or a store of an answer here still in flight
+/// when the close's bound passed, whose outcome is not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closed {
+    Here,
+    NotHere,
+    InFlight,
+}
+
+/// A wait registered in this process ([`Approver::register`]): what was
+/// taken for it here, and the stores of an answer to its request in flight
+/// here (#851).
+#[derive(Debug)]
+struct WaitEntry {
+    /// Wakes the wait once an answer is taken here; its identity is the
+    /// wait's.
+    woken: Arc<Notify>,
+    /// An answer to the request was taken in this process while the wait
+    /// was registered.
+    answered: bool,
+    /// The stores announced ([`Approver::storing`]) that have not ended.
+    storing: usize,
+    /// Wakes a close that waits for a store in flight, once one ends.
+    settled: Arc<Notify>,
+}
+
+/// A store of an answer in flight in this process, announced to the wait
+/// for its request ([`Approver::storing`], #851). It ends once: by
+/// [`stored`](Self::stored), by [`refused`](Self::refused), or dropped with
+/// neither, which marks nothing.
+#[derive(Debug)]
+pub(crate) struct Storing {
+    waiting: Arc<Mutex<HashMap<String, WaitEntry>>>,
+    approval_id: String,
+    /// The wait it was counted on, by that wait's identity; none when no
+    /// wait was registered as the store was announced.
+    counted: Option<Arc<Notify>>,
+    ended: bool,
+}
+
+impl Storing {
+    /// The answer was stored. The wait it was counted on, while that wait
+    /// is registered, is marked as answered here and woken, under the same
+    /// lock as the count drops. One counted on no wait ends as
+    /// [`Approver::answered`] does: it marks the wait registered now, if
+    /// any.
+    pub(crate) fn stored(mut self) {
+        self.end(true);
+    }
+
+    /// The store was refused (decided by another, expired, unknown,
+    /// invalid, or not stored): nothing is marked (#851, rule 2).
+    pub(crate) fn refused(mut self) {
+        self.end(false);
+    }
+
+    fn end(&mut self, stored: bool) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        let mut waiting = lock(&self.waiting);
+        let Some(counted) = &self.counted else {
+            if stored && let Some(entry) = waiting.get_mut(&self.approval_id) {
+                entry.answered = true;
+                entry.woken.notify_one();
+            }
+            return;
+        };
+        // The wait it counted on, by identity: gone if it was closed or
+        // dropped, also when a later wait for the request is registered.
+        let Some(entry) = waiting
+            .get_mut(&self.approval_id)
+            .filter(|entry| Arc::ptr_eq(&entry.woken, counted))
+        else {
+            return;
+        };
+        if stored {
+            entry.answered = true;
+            entry.woken.notify_one();
+        }
+        entry.storing = entry.storing.saturating_sub(1);
+        entry.settled.notify_one();
+    }
+}
+
+impl Drop for Storing {
+    /// Ended with neither outcome (a panic in the store, or the runtime
+    /// ending): the count drops, and nothing is marked.
+    fn drop(&mut self) {
+        self.end(false);
+    }
+}
+
+/// The test stages of a store of an answer in this process (#851; in
+/// `script.rs`, [`hold_if_asked`]), read before the store's task starts:
+/// `answer_judging`, before the store, and `answer_stored`, once it is
+/// stored and before its end marks the wait.
+///
+/// [`hold_if_asked`]: crate::script::hold_if_asked
+#[derive(Debug, Clone)]
+pub(crate) struct StoreStages {
+    #[cfg(test)]
+    judging: Option<(Arc<Notify>, Arc<Notify>)>,
+    #[cfg(test)]
+    stored: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+impl StoreStages {
+    /// The stage `answer_judging`: a retry's answer is judged, and its
+    /// store has not started.
+    pub(crate) async fn judging(&self) {
+        crate::script::hold_if_asked("answer_judging").await;
+        #[cfg(test)]
+        held(self.judging.as_ref()).await;
+    }
+
+    /// The stage `answer_stored`: a retry's answer is stored, and no wait
+    /// of this process is marked as answered here for it yet.
+    pub(crate) async fn stored(&self) {
+        crate::script::hold_if_asked("answer_stored").await;
+        #[cfg(test)]
+        held(self.stored.as_ref()).await;
+    }
+}
+
+/// A unit test's stage: notifies the first, then waits for the second.
+#[cfg(test)]
+async fn held(stage: Option<&(Arc<Notify>, Arc<Notify>)>) {
+    if let Some((held, release)) = stage {
+        held.notify_one();
+        release.notified().await;
     }
 }
 
@@ -1768,6 +2027,319 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// An `Approver` on stores in memory, for #851's rows on a wait's close
+    /// and the stores of an answer in flight in this process.
+    fn in_memory() -> Approver {
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let engine = Arc::new(Approvals::new(
+            Arc::new(keys),
+            Arc::new(MemoryStore::new()),
+            journal.clone(),
+            Duration::from_secs(60),
+        ));
+        Approver::new(engine, journal)
+    }
+
+    /// A pending request for a call, in `approver`'s store.
+    async fn requested(approver: &Approver) -> String {
+        let engine = approver.engine();
+        engine
+            .request(
+                "run_1",
+                Kind::Call,
+                vec![Asked {
+                    tool: "svc.refund".to_owned(),
+                    arguments: json!({"order": "o-1"}),
+                    labels: Vec::new(),
+                    verdict: "ask".to_owned(),
+                    rules: vec!["refunds".to_owned()],
+                    asking: vec!["refunds".to_owned()],
+                    scopes: vec!["run".to_owned()],
+                    policy_hash: "policy".to_owned(),
+                    tool_hash: "tool".to_owned(),
+                    rule: Some("refunds".to_owned()),
+                    reason: None,
+                    why: Vec::new(),
+                    sequence: Some(1),
+                }],
+                engine.now_ms(),
+            )
+            .await
+            .expect("requested")
+            .approval_id
+    }
+
+    /// #851, rule 1: a wait that closes while a store of an answer to its
+    /// request is in flight in this process keeps its registration until
+    /// that store ends, and takes the answer it stored as answered here.
+    #[tokio::test]
+    async fn app_005_851_a_close_waits_for_a_store_in_flight_and_takes_its_answer() {
+        let approver = in_memory();
+        let registered = approver.register("req-1");
+        let storing = approver.storing("req-1");
+        let (closed, ()) = tokio::join!(registered.close(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(
+                approver.waits_for("req-1"),
+                "the wait gave up its registration while a store was in flight"
+            );
+            storing.stored();
+        });
+        assert_eq!(closed, Closed::Here);
+        assert!(!approver.waits_for("req-1"));
+    }
+
+    /// #851, point 2 of 8290426360: a close that waits for a store in
+    /// flight is woken by the store's end, not left to its bound.
+    #[tokio::test]
+    async fn app_005_851_a_close_ends_when_its_store_ends_not_at_its_bound() {
+        let approver = in_memory();
+        let registered = approver.register("req-1");
+        let storing = approver.storing("req-1");
+        let (closed, ()) = tokio::join!(
+            async {
+                tokio::time::timeout(Duration::from_secs(2), registered.close())
+                    .await
+                    .expect("the close did not end within 2 s of its store's end")
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                storing.stored();
+            }
+        );
+        assert_eq!(closed, Closed::Here);
+    }
+
+    /// #851: a wait that closes, or is dropped, takes its own entry alone.
+    /// A later wait for the same request keeps its entry, and what was
+    /// taken for it there.
+    #[tokio::test]
+    async fn app_005_851_a_wait_gone_leaves_a_later_waits_entry_for_the_same_request() {
+        let approver = in_memory();
+        let closing = approver.register("req-1");
+        let later = approver.register("req-1");
+        approver.storing("req-1").stored();
+        assert_eq!(closing.close().await, Closed::NotHere);
+        assert_eq!(later.close().await, Closed::Here);
+
+        let dropped = approver.register("req-2");
+        let later = approver.register("req-2");
+        approver.storing("req-2").stored();
+        drop(dropped);
+        assert_eq!(later.close().await, Closed::Here);
+    }
+
+    /// #851, rule 2: a store that is refused while the wait's close waits
+    /// for it marks nothing: the wait is not answered here.
+    #[tokio::test]
+    async fn app_005_851_a_close_that_waits_for_a_refused_store_is_not_answered_here() {
+        let approver = in_memory();
+        let registered = approver.register("req-1");
+        let storing = approver.storing("req-1");
+        let (closed, ()) = tokio::join!(registered.close(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            storing.refused();
+        });
+        assert_eq!(closed, Closed::NotHere);
+    }
+
+    /// #851, rule 2 and the finding of 8290426360: a guard dropped with
+    /// neither end (a panic in the store, or the runtime ending) drops its
+    /// count and marks nothing. No mark of an outcome this process does not
+    /// know stays on the wait's entry, so an answer another process stores
+    /// later is not taken as this one's.
+    #[tokio::test]
+    async fn app_005_851_a_store_guard_dropped_with_neither_end_marks_nothing() {
+        let approver = in_memory();
+        let registered = approver.register("req-1");
+        let storing = approver.storing("req-1");
+        let (closed, ()) = tokio::join!(registered.close(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(storing);
+        });
+        assert_eq!(closed, Closed::NotHere);
+        let registered = approver.register("req-2");
+        drop(approver.storing("req-2"));
+        assert_eq!(registered.close().await, Closed::NotHere);
+    }
+
+    /// #851, rule 3: nothing waits without a bound. A close waits for a
+    /// store in flight at most `suspending_wait`, one deadline for the
+    /// whole close, however often it is woken meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn app_005_851_a_close_waits_for_a_store_in_flight_at_most_suspending_wait() {
+        let approver = in_memory();
+        let bound = approver.suspending_wait();
+        let registered = approver.register("req-1");
+        let _held = approver.storing("req-1");
+        let started = tokio::time::Instant::now();
+        let (closed, ()) = tokio::join!(registered.close(), async {
+            // Other stores start and end meanwhile, each waking the close.
+            for _ in 0..5 {
+                tokio::time::sleep(bound / 10).await;
+                approver.storing("req-1").refused();
+            }
+        });
+        assert_eq!(closed, Closed::InFlight);
+        let took = started.elapsed();
+        assert!(
+            took >= bound && took < bound + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert!(!approver.waits_for("req-1"));
+    }
+
+    /// #851, point 1 of 8290426360: a store that found no wait registered
+    /// ends as `answered` does, marking the wait registered at that moment,
+    /// if any. One that counted on a wait acts on that wait alone, by
+    /// identity: a wait dropped while its store was in flight leaves
+    /// nothing marked, and the store's end finds no entry, also when a
+    /// later wait for the same request is registered by then.
+    #[tokio::test]
+    async fn app_005_851_a_stores_end_acts_on_the_wait_it_counted_on() {
+        let approver = in_memory();
+        let uncounted = approver.storing("req-1");
+        let registered = approver.register("req-1");
+        uncounted.stored();
+        assert_eq!(registered.close().await, Closed::Here);
+
+        approver.storing("req-2").stored();
+        assert_eq!(approver.register("req-2").close().await, Closed::NotHere);
+
+        let dropped = approver.register("req-3");
+        let storing = approver.storing("req-3");
+        drop(dropped);
+        assert!(!approver.waits_for("req-3"));
+        let later = approver.register("req-3");
+        storing.stored();
+        assert_eq!(later.close().await, Closed::NotHere);
+    }
+
+    /// #851, the bound (8290426360): a store still in flight past it leaves
+    /// the wait's conclusion to the request. Decided on `mcp`: answered
+    /// here (the plan is still claimed before it runs). Still pending, past
+    /// the short wait: as today, given up for now and not answered here.
+    #[tokio::test(start_paused = true)]
+    async fn app_005_851_a_wait_past_its_bound_for_a_store_here_concludes_by_the_request() {
+        for decided in [true, false] {
+            let approver = in_memory();
+            let id = requested(&approver).await;
+            if decided {
+                let engine = approver.engine();
+                engine
+                    .answer(
+                        &id,
+                        crate::approvals::Answer::Approve,
+                        "another serve",
+                        "mcp",
+                        engine.now_ms(),
+                    )
+                    .await
+                    .expect("stored");
+            }
+            let suspensions = crate::suspend::Suspensions::new(
+                Arc::new(MemoryStore::new()),
+                Arc::new(callgate_journal::ResultKey::new([3; 32])),
+                approver.journal.clone(),
+                Duration::ZERO,
+            );
+            let live = suspensions.live_wait(Instant::now());
+            let registered = approver.register(&id);
+            let _held = approver.storing(&id);
+            let started = tokio::time::Instant::now();
+            let (end, here) = approver.waited_here(&registered, Some(&live), None).await;
+            assert!(
+                started.elapsed() >= approver.suspending_wait(),
+                "decided {decided}: the close did not wait for the store"
+            );
+            if decided {
+                assert!(matches!(end, WaitEnd::Decided(_)), "not ended as decided");
+                assert!(here, "decided on mcp past the bound: answered here");
+            } else {
+                assert!(
+                    matches!(end, WaitEnd::ShortWaitOver),
+                    "not ended as given up for now"
+                );
+                assert!(!here, "pending past the bound: not answered here");
+            }
+        }
+    }
+
+    /// #851, the bound: a store here still in flight past it, with the
+    /// request decided on another channel, is not this process's answer:
+    /// the wait is not answered here. Only an answer on `mcp` is taken as
+    /// this process's past the bound.
+    #[tokio::test(start_paused = true)]
+    async fn app_005_851_a_wait_past_its_bound_decided_on_another_channel_is_not_answered_here() {
+        let approver = in_memory();
+        let id = requested(&approver).await;
+        let engine = approver.engine();
+        engine
+            .answer(
+                &id,
+                crate::approvals::Answer::Approve,
+                "local",
+                "callback",
+                engine.now_ms(),
+            )
+            .await
+            .expect("stored");
+        let registered = approver.register(&id);
+        let _held = approver.storing(&id);
+        let (end, here) = approver.waited_here(&registered, None, None).await;
+        assert!(matches!(end, WaitEnd::Decided(_)), "not ended as decided");
+        assert!(
+            !here,
+            "decided on the callback past the bound: not answered here"
+        );
+    }
+
+    /// #851, the bound: a wait whose short wait ended with its request
+    /// pending, and whose close passed its bound with a store here still in
+    /// flight, reads its request again. Decided on `mcp` meanwhile (as
+    /// another process stores an answer), it is answered here; the plan is
+    /// still claimed once before it runs.
+    #[tokio::test(start_paused = true)]
+    async fn app_005_851_a_wait_past_its_bound_reads_its_request_again() {
+        let approver = in_memory();
+        let id = requested(&approver).await;
+        let suspensions = crate::suspend::Suspensions::new(
+            Arc::new(MemoryStore::new()),
+            Arc::new(callgate_journal::ResultKey::new([3; 32])),
+            approver.journal.clone(),
+            Duration::ZERO,
+        );
+        let live = suspensions.live_wait(Instant::now());
+        let registered = approver.register(&id);
+        let _held = approver.storing(&id);
+        let ((end, here), ()) = tokio::join!(
+            approver.waited_here(&registered, Some(&live), None),
+            async {
+                tokio::time::sleep(approver.suspending_wait() / 2).await;
+                let engine = approver.engine();
+                engine
+                    .answer(
+                        &id,
+                        crate::approvals::Answer::Approve,
+                        "another serve",
+                        "mcp",
+                        engine.now_ms(),
+                    )
+                    .await
+                    .expect("stored");
+            }
+        );
+        assert!(
+            matches!(end, WaitEnd::Decided(_)),
+            "the request was not read again past the bound"
+        );
+        assert!(here, "decided on mcp past the bound: answered here");
+    }
 
     /// B of the architect's delta read of #466 at `30ecad76`: a replayed or
     /// a live call can wake on a request that another claimer closed
