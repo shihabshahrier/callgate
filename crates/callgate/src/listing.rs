@@ -277,7 +277,10 @@ fn usable_at(
 /// What a listing task of [`Listings::listed_as`] got for its server.
 enum Got {
     /// A listing kept for the principal while the task waited for the
-    /// server's guard (CON-001), which a request may use.
+    /// server's guard (CON-001): a request's task takes it when
+    /// [`usable_at`] says it may serve it; the load's task takes it while the
+    /// server's listing epoch is the one it was taken at, whatever its
+    /// `ttlMs`, and gives it no use (#848).
     Kept(Kept),
     /// A listing it took itself.
     Listed(Result<callgate_mcp::Listed, DispatchError>),
@@ -904,6 +907,12 @@ impl Listings {
             let owner = principal.to_owned();
             let cap = self.cap;
             listing.spawn(async move {
+                // #848 (test-hooks builds only): the load's task for this
+                // server held before it takes the server's guard, so a test
+                // can have a request list the server first.
+                if quiet {
+                    crate::script::hold_load_before_guard(&server).await;
+                }
                 // Held until this listing is kept: one listing of a server
                 // at a time.
                 let held = match one {
@@ -913,13 +922,22 @@ impl Listings {
                 // Kept for this principal while this waited (CON-001; point
                 // 1 of 8250185462), while a request may use it; the load's
                 // own pass spends no use. No listing begins, so no end is
-                // told.
+                // told. The load is no request (#848, ruling 8285983577): its
+                // work for the server is done by any listing kept since its
+                // look and taken at the server's epoch now, whatever its
+                // `ttlMs`, and it gives that listing no use.
                 let since = {
                     let now = ms_now(clock.as_ref());
                     let mut kept = lock(&kept);
                     kept.get_mut(&(owner, server.clone()))
                         .filter(|entry| entry.taken.generation > before)
-                        .filter(|entry| usable_at(&dispatcher, cap, &server, entry, now))
+                        .filter(|entry| {
+                            if quiet {
+                                dispatcher.list_epoch(&server).ok() == Some(entry.taken.epoch)
+                            } else {
+                                usable_at(&dispatcher, cap, &server, entry, now)
+                            }
+                        })
                         .map(|entry| {
                             if !quiet {
                                 entry.from_load = false;
@@ -1108,6 +1126,7 @@ impl Listings {
     /// call that needs it, which reports it.
     pub(crate) async fn load(&self) {
         let _ = self.catalog_quietly(true).await;
+        crate::script::hold_if_asked("load_ended").await;
     }
 
     /// [`catalog`](Self::catalog); `quiet`: a failure is logged at `debug`.
