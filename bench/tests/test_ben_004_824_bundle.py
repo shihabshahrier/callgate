@@ -1077,3 +1077,20 @@ def test_ben_004_824_each_evidence_is_read_by_its_own_platform(
     assert done.code != 0, done.out
     assert f"{READ_KEYS}/fixed-1/evidence.json:1: processes.unplaced[0]: local-path" in done.out
     assert f"{READ_PASSWD}/fixed-1/evidence.json" not in done.out, done.out
+
+
+def test_ben_004_824_the_runners_home_in_a_file_that_is_not_evidence_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A journal, read right after the macOS evidence of its attempt, that
+    # holds the same field is not a process line.
+    root = _process_round(tmp_path, "macos", unplaced=[RUNNER_LINE])
+    _write(
+        root / READ_PASSWD / "fixed-1" / "journal.json",
+        {"processes": {"unplaced": [RUNNER_LINE]}},
+    )
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0, done.out
+    assert f"{READ_PASSWD}/fixed-1/journal.json:1: processes.unplaced[0]: local-path" in (
+        done.out
+    ), done.out
