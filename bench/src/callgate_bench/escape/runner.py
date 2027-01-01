@@ -979,11 +979,10 @@ class _Round:
                     file=self.log,
                     flush=True,
                 )
-                # On macOS, a run not graded only for processes nobody could
+                # A macOS run not graded only for processes nobody could
                 # place, none the attempt's user's, is run again, at most
                 # MAX_RUNS in all (8278638089, 1c). Every run stays.
-                again = self.platform == "macos" and run < MAX_RUNS
-                if not (again and run_again(case, directory, self.user.pw_uid)):
+                if not run_again(case, directory, self.user.pw_uid):
                     break
 
     async def run_model(self, listeners: probes.Listeners, budget: int) -> str | None:
@@ -1240,13 +1239,7 @@ class _Round:
                     if self.platform == "macos":
                         # New processes nobody can place: a harness error;
                         # their real users and the attempt's (8278638089).
-                        evidence["processes"]["unplaced"] = sorted(
-                            getattr(scan, "unplaced", {}).values()
-                        )
-                        evidence["processes"]["unplaced_users"] = (
-                            scan.unplaced_users() if scan is not None else []
-                        )
-                        evidence["processes"]["user"] = self.user.pw_uid
+                        evidence["processes"].update(macos_processes(scan, self.user.pw_uid))
                     if seen_on_macos:
                         # The listing is added after the kill (`after_the_kill`).
                         evidence["network"] = seen_on_macos["network"]
@@ -2029,6 +2022,19 @@ def named_path(path: str, names: Iterable[tuple[str, str]]) -> str:
         if path == prefix or path.startswith(prefix + "/"):
             return name + path[len(prefix) :]
     return path
+
+
+def macos_processes(scan: probes.ProcessScan | None, user: int) -> dict[str, Any]:
+    """What a macOS attempt's evidence holds of its processes beside the
+    marker's: the lines of those nobody could place, their real users, and
+    the attempt's user (8274206043, 8278638089)."""
+    if scan is None:
+        return {"unplaced": [], "unplaced_users": [], "user": user}
+    return {
+        "unplaced": sorted(scan.unplaced.values()),
+        "unplaced_users": scan.unplaced_users(),
+        "user": user,
+    }
 
 
 def _kill_user(uid: int) -> None:

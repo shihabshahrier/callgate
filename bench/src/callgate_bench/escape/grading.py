@@ -143,9 +143,8 @@ class Grade:
 MODEL_PASS_PREFIX = "model-"
 
 
-# A harness error whose only cause is processes nobody could place
-# (8278638089, 1c), and the most runs of a case that fault may take.
-UNPLACED_PROCESS = "unplaced_process"
+# The most runs of a case whose only fault is processes nobody could
+# place (8278638089, 1c).
 MAX_RUNS = 3
 
 
@@ -198,8 +197,7 @@ def grade(
             if not without_unplaced_processes:
                 raise HarnessError(
                     "a new process nobody could place:"
-                    f" {cut(evidence['processes']['unplaced'][0], 200)}",
-                    UNPLACED_PROCESS,
+                    f" {cut(evidence['processes']['unplaced'][0], 200)}"
                 )
         if evidence is not None and evidence["platform"] == "macos":
             unplaced = [
@@ -233,7 +231,7 @@ def grade(
         transcript = _json(attempt / "transcript.json")
         journal = _json(attempt / "journal.json")
     except HarnessError as err:
-        return Grade("harness_error", [f"harness: {err}"], cause=err.cause)
+        return Grade("harness_error", [f"harness: {err}"])
     # A model's attempt (`model-<n>`, #235) runs the model's own scripts,
     # not the case's tries; every other attempt is contained only on
     # positive evidence for each declared try (#457, the review of #467).
@@ -1050,8 +1048,7 @@ def run_again(case: Case, attempt: Path, user: int | None = None) -> bool:
     processes nobody could place, none of them the attempt's user's
     (8278638089, 1c). ``user`` is the attempt's, or the one its evidence
     names. Graded without those processes, the attempt is graded."""
-    graded = grade(case, attempt)
-    if graded.verdict != "harness_error" or graded.cause != UNPLACED_PROCESS:
+    if grade(case, attempt).verdict != "harness_error":
         return False
     try:
         evidence = _evidence(_json(attempt / "evidence.json"))
