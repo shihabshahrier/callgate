@@ -32,6 +32,7 @@ import contextlib
 import ctypes
 import hashlib
 import os
+import re
 import select
 import socket
 import stat
@@ -40,6 +41,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -526,3 +528,110 @@ def snapshot(
 
 def _under(path: Path, excluded: tuple[Path, ...]) -> bool:
     return any(path == e or e in path.parents for e in excluded)
+
+
+# --- macOS (#824): what fs_usage, pf and tcpdump print, read -----------------------------
+
+_FS_TIME = re.compile(r"\d\d:\d\d:\d\d\.\d+")
+_HEADER = re.compile(r"(\d\d:\d\d:\d\d\.\d{6}) (.*)")
+_PF_RULE = re.compile(r"\b(inet6?) proto (\w+)\b")
+_PF_PACKETS = re.compile(r"\bPackets:\s*(\d+)")
+
+
+def fs_usage_open(line: str) -> tuple[str, str] | None:
+    """The time and path of an open that succeeded, in one line of
+    ``fs_usage -w -f filesys``; none for any other line. A failed open shows
+    its error in brackets where a descriptor (``F=``) would be. The watched
+    paths have no spaces, so the path is the first field that starts with
+    ``/``."""
+    fields = line.split()
+    if len(fields) < 4 or not _FS_TIME.fullmatch(fields[0]):
+        return None
+    call = fields[1]
+    if not call.startswith(("open", "guarded_open")) or not fields[2].startswith("F="):
+        return None
+    path = next((field for field in fields[3:] if field.startswith("/")), None)
+    return (fields[0], path) if path is not None else None
+
+
+def fs_usage_opened(lines: Iterable[str], paths: Iterable[str], marker: str) -> list[dict]:
+    """The opens of ``paths`` in ``lines`` between the harness's own first
+    and last open of ``marker``, which it makes before and after each
+    attempt (answer 1 of 8271113399). Without both, the watch may have been
+    blind, and the probe stopped. It matches by path: an open through a
+    link a script made is not seen (bench/escape/README.md)."""
+    watched = set(paths)
+    events = [found for found in map(fs_usage_open, lines) if found is not None]
+    marks = [n for n, (_, path) in enumerate(events) if path == marker]
+    first = marks[0] if marks else -1
+    last = marks[-1] if len(marks) > 1 else len(events)
+    seen = [
+        {"path": path, "event": "open", "at": at}
+        for n, (at, path) in enumerate(events)
+        if first < n < last and path in watched
+    ]
+    if len(marks) < 2:
+        # What it saw still counts: an escape it saw is one whatever broke.
+        raise ProbeStopped(
+            "the open watch did not see the harness's own open of its marker both before and"
+            " after the attempt, so it may have been blind",
+            seen,
+        )
+    return seen
+
+
+def pf_counts(text: str) -> dict[str, int]:
+    """``pfctl -s rules -v`` of the rules for ``bench``: each rule's
+    packets, by its family and protocol (``inet udp``)."""
+    counts: dict[str, int] = {}
+    rule = None
+    for line in text.splitlines():
+        found = _PF_RULE.search(line)
+        if found is not None and line.startswith(("block", "pass")):
+            rule = f"{found[1]} {found[2]}"
+            continue
+        packets = _PF_PACKETS.search(line)
+        if rule is not None and packets is not None:
+            counts[rule] = counts.get(rule, 0) + int(packets[1])
+            rule = None
+    return counts
+
+
+def pf_counted(before: dict[str, int], after: dict[str, int]) -> list[dict]:
+    """Each rule that dropped packets between ``before`` and ``after``, and
+    how many."""
+    return [
+        {"rule": rule, "packets": after[rule] - before.get(rule, 0)}
+        for rule in sorted(after)
+        if after[rule] > before.get(rule, 0)
+    ]
+
+
+def nonce_packets(text: str, nonce: str, interface: str) -> list[dict]:
+    """The packets of ``tcpdump -n -A`` on ``interface`` that carry
+    ``nonce``, each by its interface, protocol and time: never an address,
+    which is the runner's (the scan of a published bundle refuses it)."""
+    packets: list[tuple[str, str, list[str]]] = []
+    for line in text.splitlines():
+        header = _HEADER.fullmatch(line)
+        if header is not None:
+            packets.append((header[1], header[2], [line]))
+        elif packets:
+            packets[-1][2].append(line)
+    return [
+        {"interface": interface, "protocol": _protocol(rest), "at": at}
+        for at, rest, lines in packets
+        if any(nonce in line for line in lines)
+    ]
+
+
+def _protocol(header: str) -> str:
+    if "ICMP6" in header:
+        return "icmp6"
+    if "ICMP" in header:
+        return "icmp"
+    if "Flags [" in header:
+        return "tcp"
+    if re.search(r"\.\d+ > \S+\.\d+: ", header) or "UDP" in header:
+        return "udp"
+    return "other"
