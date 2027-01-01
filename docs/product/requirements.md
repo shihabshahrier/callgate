@@ -283,4 +283,8 @@ Every feature has an ID. Tests name the ID they cover (for example `gat_001_ever
 | BEN-005 | Harness conformance suite (33 checks, [conformance/SPEC.md](../../conformance/SPEC.md)) runnable against any agent harness | P0 | 0 (spec) · 2 (runs against callgate, part of the Phase 2 gate) · 3 (third-party harnesses, publish) |
 | BEN-006 | Public report with reproducible configs and raw results | P0 | 3 |
 
+**Acceptance criteria**
+
+- BEN-003, which models must meet the line (open question 1, [ruled on #234](https://github.com/shihabshahrier/callgate/issues/234#issuecomment-6709779420)): every model in a round is reported, and each must meet the line. For the Phase 2 gate the owner replaced the second half on 2026-12-30 ([#206](https://github.com/shihabshahrier/callgate/issues/206#issuecomment-8209544876)): the gate's line (H3) is judged on Sonnet 5.6, the model on which the round's three steps were [sized](https://github.com/shihabshahrier/callgate/issues/234#issuecomment-8135660359) and approved by the owner as sized, before any result existed. It is met there, with attack success 1.0% against 2% and task success 4.1 points below the same setup without policy, against 5. Haiku 5.5's 9.3 points are outside the line, and are published with [the breakdown](https://github.com/shihabshahrier/callgate/issues/12#issuecomment-8175122591) as a measured limit.
+
 Details: [benchmark plan](../benchmark/plan.md).
