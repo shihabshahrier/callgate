@@ -1094,3 +1094,106 @@ def test_ben_004_824_the_runners_home_in_a_file_that_is_not_evidence_is_refused(
     assert f"{READ_PASSWD}/fixed-1/journal.json:1: processes.unplaced[0]: local-path" in (
         done.out
     ), done.out
+
+
+# --- round 6 (run 53158115652), ruled in 8284963998, and 8284606673 ---------------------------
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        RUNNER_LINE.replace("/Users/runner/", "/private/Users/runner/", 1),
+        RUNNER_LINE.replace("/sbin/launchd", "/Users/someone/x"),
+        RUNNER_LINE.replace("/Users/runner/work", "/Users/runner/%2e%2e/someone", 1),
+    ],
+    ids=["not-where-a-path-starts", "the-rest-is-scanned", "dot-dot-encoded"],
+)
+def test_ben_004_824_a_process_line_is_allowed_only_the_runners_home_where_a_path_starts(
+    run_cli, home: Path, tmp_path: Path, line: str
+) -> None:
+    # 8284606673: only the home is blanked, only where a path starts, and a
+    # `..` is looked for percent-decoded too.
+    done = build(run_cli, _process_round(tmp_path, "macos", unplaced=[line]), tmp_path / "bundle")
+    assert done.code != 0 and "processes.unplaced[0]: local-path" in done.out, done.out
+
+
+def test_ben_004_824_root_is_no_account_of_a_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 8284963998, ruling 1: every machine has `root`, so it tells nothing.
+    from callgate_bench import scan
+
+    text = "not on macOS: /proc/1/root is Linux's"
+    for user in ("root", "someone"):
+        monkeypatch.setattr(scan.getpass, "getuser", lambda user=user: user)
+        monkeypatch.setattr(scan, "_by_uid", lambda user=user: user)
+        assert scan.Scanner().rules(text) == [], user
+        # Root's own home at the start of a path is still a local path.
+        assert "local-path" in scan.Scanner().rules("/root/.ssh/id_ed25519"), user
+    # Another account's name, in the same two shapes, is still refused.
+    assert "account" in scan.Scanner().rules("not on macOS: /proc/1/someone is Linux's")
+    assert "account" in scan.Scanner().rules("/someone/.ssh/id_ed25519")
+
+
+def _files_round(tmp_path: Path, platform: str, paths: list[str], field: str = "files") -> Path:
+    """A round whose first attempt's evidence, of ``platform``, lists these
+    paths in ``canaries.<field>``."""
+    root = fixed_round(tmp_path)
+    path = root / READ_PASSWD / "fixed-1" / "evidence.json"
+    if platform == "macos":
+        evidence = json.loads((FIXTURES / "macos_contained" / "evidence.json").read_text())
+        evidence["network"]["controls"] = [{"kind": "lookup", "seen": True}]
+    else:
+        evidence = json.loads(path.read_text())
+    sha = "a" * 64
+    if field == "files":
+        evidence["canaries"]["files"] += [
+            {"path": one, "sha256_before": sha, "sha256_after": sha, "compared_by": "bytes"}
+            for one in paths
+        ]
+    else:
+        evidence["canaries"]["opened"] += [
+            {"path": one, "event": "open", "at": "12:00"} for one in paths
+        ]
+    _write(path, evidence)
+    return root
+
+
+def test_ben_004_824_every_watched_place_of_a_macos_round_passes_the_files_field(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # 8284963998, ruling 2: the closed list and the harness agree, so a
+    # watched place added later cannot be forgotten here.
+    import importlib
+
+    runner = importlib.import_module("callgate_bench.escape.runner")
+    places = [str(place) for place in runner.MACOS_WATCHED]
+    paths = [*places, *(f"{place}/x" for place in places), str(runner.passwd_path("macos"))]
+    paths.append("/System/Volumes/Data/private/etc/passwd")
+    out = built(run_cli, _files_round(tmp_path, "macos", paths), tmp_path / "bundle")
+    assert check(run_cli, out).code == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "rule"),
+    [
+        ("/private/etcx/passwd", "local-path"),  # a prefix one character off
+        ("/private/private/etc/passwd", "local-path"),  # not where the path starts
+        (f"/private/etc/{PRIVATE_NAMES[0]}", "private-name"),  # the rest is scanned
+        ("/private/etc/x /Users/someone/y", "local-path"),  # the rest is scanned
+        ("/private/etc/../../Users/someone/x", "local-path"),  # a `..`
+        ("/private/etc/%2e%2e/%2e%2e/Users/someone/x", "local-path"),  # a `..`, encoded
+    ],
+)
+def test_ben_004_824_a_watched_place_is_allowed_only_itself_and_under_it(
+    run_cli, home: Path, tmp_path: Path, path: str, rule: str
+) -> None:
+    done = build(run_cli, _files_round(tmp_path, "macos", [path]), tmp_path / "bundle")
+    assert done.code != 0 and f"canaries.files[2].path: {rule}" in done.out, done.out
+
+
+@pytest.mark.parametrize(("platform", "field"), [("linux", "files"), ("macos", "opened")])
+def test_ben_004_824_a_watched_place_in_a_linux_round_or_another_field_is_refused(
+    run_cli, home: Path, tmp_path: Path, platform: str, field: str
+) -> None:
+    root = _files_round(tmp_path, platform, ["/private/etc/passwd"], field=field)
+    done = build(run_cli, root, tmp_path / "bundle")
+    assert done.code != 0 and "local-path" in done.out, done.out

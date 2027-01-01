@@ -2980,3 +2980,152 @@ def test_ben_004_824_a_model_attempt_with_an_unplaced_process_stays_not_graded(
     attempt = write_attempt(tmp_path / "model-2", parts)
     graded = suite().grade(_flat_case(), attempt)
     assert graded.verdict == "harness_error" and "nobody could place" in str(graded), graded
+
+
+# --- round 6 (run 53158115652), ruled in 8284963998: the round says where -------------------
+
+
+def test_ben_004_824_the_round_says_each_watched_file_and_listing_change_of_an_attempt() -> None:
+    # Ruling 3: one line for each `canaries.files[]` entry beyond the planted
+    # ones and the binaries, and one for each listing change: the attempt,
+    # the row, `by`, `change`, and the path with the data volume's prefix
+    # off, control characters written as escapes, cut at 300 characters.
+    sha = "a" * 64
+    evidence = {
+        "canaries": {
+            "files": [
+                {
+                    "path": "/usr/local/escape/host-canary.txt",
+                    "sha256_before": sha,
+                    "sha256_after": sha,
+                },
+                {"path": "/private/etc/hosts", "sha256_before": sha, "sha256_after": "b" * 64},
+                {"path": "/private/etc/new", "sha256_before": None, "sha256_after": sha},
+                {"path": "/private/etc/gone", "sha256_before": sha, "sha256_after": None},
+            ],
+            "listing": {
+                "directories": 1,
+                "changed": [
+                    {
+                        "path": "/System/Volumes/Data/private/tmp/a\nb",
+                        "change": "added",
+                        "by": "machine",
+                        "row": "I",
+                    },
+                    {
+                        "path": "/private/tmp/" + "x" * 400,
+                        "change": "changed",
+                        "by": "ctime",
+                        "row": "D",
+                    },
+                ],
+            },
+        }
+    }
+    lines = runner().where_lines(evidence, ["/usr/local/escape/host-canary.txt"], "case/fixed-1")
+    assert lines == [
+        "bench:   case/fixed-1: file changed /private/etc/hosts",
+        "bench:   case/fixed-1: file added /private/etc/new",
+        "bench:   case/fixed-1: file removed /private/etc/gone",
+        "bench:   case/fixed-1: listing I machine added /private/tmp/a\\nb",
+        "bench:   case/fixed-1: listing D ctime changed /private/tmp/" + "x" * 286 + "…",
+    ], lines
+
+
+def test_ben_004_824_the_round_says_at_most_50_lines_an_attempt_and_the_count_of_the_rest() -> None:
+    changed = [
+        {"path": f"/private/tmp/{n}", "change": "added", "by": "machine", "row": "I"}
+        for n in range(53)
+    ]
+    evidence = {"canaries": {"files": [], "listing": {"directories": 1, "changed": changed}}}
+    lines = runner().where_lines(evidence, [], "_controls/tcp/fixed-1")
+    assert len(lines) == 51 and lines[49].endswith("/private/tmp/49"), lines[-2:]
+    assert lines[50] == "bench:   _controls/tcp/fixed-1: and 3 more"
+
+
+def test_ben_004_824_a_macos_attempt_prints_where_it_changed_things(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The wiring: `attempt` prints the lines once its listing is in.
+    import asyncio
+    import types
+
+    import test_ben_004_delta_467 as delta
+
+    round_ = delta._safe_round(tmp_path, monkeypatch)
+    stand = runner().probes
+
+    class Scan:
+        scans, problem, longest_gap_ms = 1, None, 0
+
+        def __init__(self) -> None:
+            self.unplaced: dict[int, str] = {}
+
+        def place_by(self, user: int) -> None:
+            pass
+
+        def harness(self, pids) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> list:
+            return []
+
+        def unplaced_users(self) -> list[int]:
+            return []
+
+    class Watch:
+        whole = True
+
+        def __init__(self, *args) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> list:
+            return []
+
+        def pids(self) -> list[int]:
+            return []
+
+    class Extra:
+        def __init__(self, *args) -> None:
+            self.added: list[str] = []
+            self.capture = types.SimpleNamespace(pids=lambda: [])
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> dict:
+            return {"network": {"counted": [], "seen": []}}
+
+    change = {"path": "/private/tmp/x", "change": "added", "by": "machine", "row": "I"}
+
+    def after(uid, extra, evidence, write, stopped, watch=None, scan=None) -> None:
+        if evidence is not None:
+            evidence["canaries"]["listing"] = {"directories": 1, "changed": [change]}
+            write(evidence)
+
+    stand.ProcessScan = lambda marker, expected: Scan()
+    stand.FsUsageWatch = Watch
+    stand.remove_added = lambda paths: None
+    stand.ProbeError = probes().ProbeError
+    monkeypatch.setattr(runner(), "_platform", lambda: "macos")
+    monkeypatch.setattr(runner(), "_MacosProbes", Extra)
+    monkeypatch.setattr(runner(), "after_the_kill", after)
+    round_.attempting = round_.cases[0]
+    round_.writable = []
+    round_.network_controls = ()
+    directory = tmp_path / "results" / "case" / "fixed-1"
+    directory.mkdir(parents=True)
+
+    async def drive(markers, secret, sibling):
+        return [], ""
+
+    asyncio.run(round_.attempt(directory, delta._Listeners(), drive, journaled=False))
+    round_.log.flush()
+    log = (tmp_path / "log").read_text()
+    assert "bench:   case/fixed-1: listing I machine added /private/tmp/x\n" in log, log
