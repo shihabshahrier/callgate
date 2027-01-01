@@ -792,9 +792,10 @@ jobs:
           scripts/fuzz-seeds.test.sh
           python3 -I scripts/box-nightly-report.test.py
           scripts/check-macos.test.sh
-      # What the archive carries beside the tests ([profile.ci.archive]),
-      # which nextest's setup scripts build in a run from the sources. No
-      # harness test runs on macOS, so `callgate` is not built on its own.
+      # Each path the archive carries beside the tests ([profile.ci.archive]).
+      # The archive's own build links each again with the workspace's
+      # features, and the archive takes those (nextest.toml). No harness test
+      # runs on macOS, so `callgate` is not built on its own.
       - name: Build the binaries the tests start
         run: cargo build --locked -p callgate-cli -p callgate-schema -p callgate-testkit --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck --bin mock-mcp-server --bin fake-worker --bin outside-group --bin refuse-sockets
       - name: Archive the tests
