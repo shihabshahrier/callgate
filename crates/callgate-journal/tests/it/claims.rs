@@ -14,7 +14,7 @@ use callgate_journal::{
 use callgate_policy::{Policy, Rule, Verdict};
 use serde_json::json;
 
-use crate::support::kinds;
+use crate::support::{FixedState as _, kinds};
 
 const WALL_MS: u64 = 1_000;
 
@@ -102,7 +102,7 @@ async fn drops_a_lost_claims_records(store: Arc<impl Both>) {
         RunState::new("run_1"),
     );
     let decided = a
-        .as_runner(&a_runner, gate.check(&in_force, &call, &state))
+        .as_runner(&a_runner, gate.check_fixed(&in_force, &call, &state))
         .await;
     assert!(
         !matches!(decided, Outcome::Allowed(_)),
@@ -350,7 +350,9 @@ async fn allowed(gate: &Gate, sequence: u64) -> bool {
     let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
     let in_force = InForce::of(policy);
     let call = Call::new("svc.refund", json!({"n": 1})).sequence(sequence);
-    let decided = gate.check(&in_force, &call, &RunState::new("run_1")).await;
+    let decided = gate
+        .check_fixed(&in_force, &call, &RunState::new("run_1"))
+        .await;
     matches!(decided, Outcome::Allowed(_))
 }
 

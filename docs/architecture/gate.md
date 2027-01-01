@@ -10,7 +10,7 @@ The gate decides **allow**, **deny** or **ask** for every downstream tool call, 
 2. **Order-independent.** Rules compose; reordering a file or adding a preset never makes a decision more permissive by accident.
 3. **Explainable.** Every decision names the rules and labels that produced it (`callgate policy explain`).
 4. **Testable.** Policies come with fixture files of calls and expected decisions (`callgate policy test`).
-5. **Fast.** `Gate::check` p99 under 100 µs with 200 rules and no protected paths set. With the protected paths `serve` sets, the check's cost grows with the size of a call's text; it is reported with no budget yet (#801; overview.md, "Performance budgets").
+5. **Fast.** `Gate::check` p99 under 100 µs with 200 rules and no protected paths set. With the protected paths `serve` sets, the check's cost grows with the size of a call's text. A call with just under 1 MiB of text in one of the three shapes [`gate_check`](../../crates/callgate/benches/gate_check.rs) times, all ASCII with no `%`, is checked in under 25 ms, p50 and p99 (#814; overview.md, "Performance budgets"): `check_protected_large_long_word`, one word of letters and digits; `_short_words`, words of 1 to 8 letters one space apart; and `_separators`, tokens of 1 to 4 letters between quotes, brackets, separators, `/` and `\`, with no whitespace. Text whose words hold what a path needs, a `%` or a protected directory's last component, is outside that budget (#822): `check_protected_large_steps`, whose every word holds that component, a `%` and a `\`, is reported only. Other checks with those protected paths are reported with no budget (#801).
 
 ## Concepts
 
@@ -183,7 +183,8 @@ Everything else is the `cel` crate's: the syntax, the logical operators, `? :`, 
 ```
 0. Protected paths (#297; I4): if any string in the call's arguments names a path callgate keeps for itself,
    the decision is deny (`protected_path`), and steps 1 to 5 do not run: no rule, preset, grant, approval or
-   budget is consulted. See "Protected paths" below.
+   budget is consulted. See "Protected paths" below. What steps 1 to 5 use of the run and its conversation is
+   read once this step has ended. See "The order of the reads" below.
 1. Resolve the tool's labels (operator → trusted annotations → pessimistic default, plus argument-dependent labels).
 2. Collect every rule whose `tools` pattern matches and whose `when` is true (rules from presets included).
 3. Verdict = the most restrictive among matching rules:  deny > ask > allow.
@@ -203,6 +204,15 @@ Everything else is the `cel` crate's: the syntax, the logical operators, `? :`, 
    (`limit_exceeded`).
 6. Record the decision (verdict, matching rule ids, labels used, policy hash) before returning.
 ```
+
+**The order of the reads (#823).** A decision is made in two steps, with the host's read between them: the call's arguments are read for protected paths (`Gate::read_paths`), then the host reads the state, then the gate decides (`Gate::check`). The first step can take a while, since a call over 1 MiB is read off the async threads, and nothing the decision uses of the run is older than its end: the run's taint, the conversation's taint and denials, and the live grants, each at the time the host's clock then says. The gate reads nothing of the run's state and no clock: what it waits for after the first step is the budgets' ledger and the decision log, which the last point below names.
+
+- **It cannot be left out.** `Gate::asking` and `Gate::check` take the first step's result, which only the gate makes (`Gate::read_paths`, or `Gate::read_paths_here` where the read takes no wait). It counts for the arguments and the protected paths it was made for; with any others the call is refused with `protected_path`.
+- **Once.** In a run with an approved plan, `Gate::asking` and `Gate::check` take the same result, so the arguments are read once. A call decided again after its answer, under another policy, is read again when the protected paths were set again, as a reload does, and its state is read after that.
+- **A direct call** whose arguments are read on the thread (1 MiB or less) takes the first step right before its run starts, so the read of its conversation at the run's start (#373) comes after it. One whose arguments are read off the thread takes it after its `call` record, so a call cut off meanwhile is in the journal, and its conversation is read again after it. The same holds for one whose protected paths were set again since its run started.
+- **Fixed when the call begins**, and not read again after the first step: the policy in force (GAT-009), the tool's labels and its definition hash, and a resumed call's earlier refusal.
+- **A plan's preview** reads every site's known arguments first, then the run's and the conversation's taint.
+- **What can still change** between the state's read and the decision's record are the writes the decision itself waits for: a plan's site spent for the call, a resumed call's `approval` record, the budgets' transaction (step 5) and the record's own write (step 6). For a direct call decided with its start's read it is also what its run does between its start and its decision, such as its tool's listing and its schema check: a request decides on its conversation as it was when the request began (#373).
 
 Most-restrictive-wins makes rules order-independent and lets presets be combined safely. To carve out an exception, narrow the restrictive rule's `when`, rather than adding a permissive rule that "wins".
 
@@ -372,7 +382,7 @@ verdict = "deny"
 - A client's id is 1 to 256 characters from `A–Z a–z 0–9 . _ : -`. Any other id is refused before any work is done: a JSON-RPC `-32602` error naming the `_meta` key, or HTTP 400 for the header. It is never cut, so two different ids never share a conversation, its grants or its denial counter. The store key is the id itself, or its MAC under the journal MAC key when redaction changed the id. A minted id is `conv_` and 128 random bits in Crockford base32, like an output handle (decisions on #209).
 - Conversation taint is **persisted** in the store and expires after `[taint] conversation_ttl` of inactivity (default `24h`). Any MCP request or notification in the conversation is activity, `tools/list` and refused calls included, and so is each call the gate checks.
   - **The touch margin** (#373): activity is written only when the activity stored is more than `min(60 s, conversation_ttl / 10)` old, the touch margin, and a conversation lives `conversation_ttl` after its stored activity and the margin more. So the taint never ends before `conversation_ttl` after the last activity, and ends at most the margin later (6 s for a minute's TTL, 60 s for a day's). A process remembers the latest activity it read or wrote for each conversation, never later than the store's (a touch is remembered only when it moved a row), so a request's activity in a conversation active within the margin is neither read nor written. The run the request starts still reads the conversation's taint (below).
-  - **What a direct call costs the store** (#373): a direct run reads its conversation when it joins it, and its one call is decided with that read. That read gives its APP-008 denial count too, so checking `denials_per_conversation` reads nothing more: **a request decides on its conversation as it was when the request began** (the ruling on the merge of main into #291). A script's calls read again at each call (F1 below), and so does a direct run's call when the read at its start failed.
+  - **What a direct call costs the store** (#373): a direct run reads its conversation when it joins it, and its one call is decided with that read. That read gives its APP-008 denial count too, so checking `denials_per_conversation` reads nothing more: **a request decides on its conversation as it was when the request began** (the ruling on the merge of main into #291). A script's calls read again at each call (F1 below), and so does a direct run's call when the read at its start failed, or came before its arguments were read for the protected paths in force (#823).
   - **Delivery.** When a run's answer is delivered, its taint joins each of its conversations: the row is read, and written only when it lacks one of the labels, is gone (it expired while the run ran), or its activity is past the margin. A direct run skips that read for a conversation only when all four of these hold (the ruling on criterion 8 of #373, as corrected in the design review of #376):
     1. the run's own start read found the conversation's row (a conversation joined later, by a `requestState` retry, is read, and so is one whose row the start read did not find);
     2. that row cannot have died: the clock has not stepped back since that read, and the activity it found is still alive by the store's own rule (activity plus `conversation_ttl` plus the margin is ahead of now);
@@ -576,5 +586,5 @@ The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, ca
 - Property tests: verdicts are order-independent; adding a rule never makes a verdict more permissive unless it is an `allow` rule matching a call that had no matching rule; untrusted-server annotations never change verdicts.
 - Snapshot tests: `policy explain` output for fixture calls.
 - Preset fixture suites (GAT-006).
-- Benchmark: `Gate::check` with 200 rules that all apply to the call, alone and with the four presets' rules beside them, each with no protected paths set and with those `serve` sets, a call with just under 1 MiB of text in three shapes, and a call's label resolution (`gate_check`; [overview.md](overview.md#performance-budgets), "Performance budgets").
+- Benchmark: `Gate::check` with 200 rules that all apply to the call, alone and with the four presets' rules beside them, each with no protected paths set and with those `serve` sets, a call with just under 1 MiB of text in four shapes, and a call's label resolution (`gate_check`; [overview.md](overview.md#performance-budgets), "Performance budgets").
 - Mutation testing on the evaluator (weekly).

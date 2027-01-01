@@ -16,7 +16,7 @@ use callgate_policy::{Rule, Verdict};
 use proptest::prelude::*;
 use serde_json::json;
 
-use crate::support::{call, gate, policy};
+use crate::support::{FixedState as _, call, gate, policy};
 
 /// Everything allowed, but `ask` for a call that sends data out after the
 /// conversation read untrusted content (the criteria's rule), and `deny`
@@ -35,7 +35,7 @@ async fn gat_005_check_decides_with_the_conversation_taint_it_is_given_and_recor
     let (gate, in_force, log) = gate(rules());
     // A call with no labels has the pessimistic default, `egress` among them.
     let clean = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("mail.send", json!({})),
             &RunState::new("run_1"),
@@ -44,7 +44,7 @@ async fn gat_005_check_decides_with_the_conversation_taint_it_is_given_and_recor
     assert!(matches!(clean, Outcome::Allowed(_)), "{clean:?}");
 
     let read = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("mail.send", json!({})),
             &RunState::new("run_2").conversation_taint(["untrusted"]),
@@ -53,7 +53,7 @@ async fn gat_005_check_decides_with_the_conversation_taint_it_is_given_and_recor
     assert!(matches!(read, Outcome::Denied(_)), "{read:?}");
 
     let both = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("mail.send", json!({})),
             &RunState::new("run_3").conversation_taint(["untrusted", "private"]),
@@ -78,7 +78,7 @@ async fn gat_005_check_decides_with_the_conversation_taint_it_is_given_and_recor
 async fn gat_005_a_label_given_twice_is_recorded_once() {
     let (gate, in_force, log) = gate(rules());
     let _ = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("a.b", json!({})),
             &RunState::new("run_1").conversation_taint(["untrusted", "finance", "untrusted"]),
@@ -103,7 +103,7 @@ async fn gat_005_every_form_of_conv_seen_reads_the_conversation_taint() {
     ] {
         let (gate, in_force, log) = gate(policy(vec![Rule::new("r", Verdict::Allow).when(when)]));
         let tainted = gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &call("a.b", json!({})),
                 &RunState::new("run_1").conversation_taint(["pii"]),
@@ -114,7 +114,7 @@ async fn gat_005_every_form_of_conv_seen_reads_the_conversation_taint() {
             "{when}: {tainted:?}"
         );
         let clean = gate
-            .check(&in_force, &call("a.b", json!({})), &RunState::new("run_2"))
+            .check_fixed(&in_force, &call("a.b", json!({})), &RunState::new("run_2"))
             .await;
         assert!(matches!(clean, Outcome::Denied(_)), "{when}: {clean:?}");
         let records = log.records();
@@ -137,7 +137,7 @@ async fn gat_005_run_taint_is_not_conversation_taint() {
         Rule::new("run-only", Verdict::Deny).when(r#"run.seen("untrusted")"#),
     ]));
     let outcome = gate
-        .check(
+        .check_fixed(
             &in_force,
             &call("a.b", json!({})),
             &RunState::new("run_1").conversation_taint(["untrusted"]),
@@ -181,7 +181,7 @@ proptest! {
         };
         let decide = |labels: Vec<&'static str>| {
             let (gate, in_force, log) = gate(rules());
-            let _ = runtime.block_on(gate.check(&in_force,
+            let _ = runtime.block_on(gate.check_fixed(&in_force,
                 &call(tool, json!({"n": 1})),
                 &RunState::new("run_p").conversation_taint(labels),
             ));

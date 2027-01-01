@@ -22,8 +22,8 @@ use callgate_catalog::{
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::{Approval, Taint};
 use callgate_gate::{
-    Answered, Call, Decision, Gate, InForce, LiveGrant, Outcome, Permit, PlanUnanswered, Previewed,
-    RunState, args_hash,
+    Answered, Call, Decision, Gate, InForce, LiveGrant, Outcome, PathsRead, Permit, PlanUnanswered,
+    Previewed, RunState, SitePathsRead, args_hash,
 };
 use callgate_journal::{
     CallRecord, CallStatus, ConversationDenials, Conversations, GrantInvalid, GrantRecord,
@@ -2859,9 +2859,13 @@ impl Calls {
     /// now, under the policy with hash `policy_hash`, and the conversation's
     /// taint in it: the run's floor, which a run stored at the call keeps
     /// (GAT-005, J2).
+    ///
+    /// `_paths` is the read of the call's arguments for protected paths,
+    /// taken so that no state is read before it has ended (#823).
     #[allow(clippy::too_many_arguments)]
     async fn decision_state(
         &self,
+        _paths: &PathsRead,
         run_id: &str,
         seq: u64,
         caller: Caller,
@@ -2929,18 +2933,54 @@ impl Calls {
         )
     }
 
-    /// The gate's preview of `call` in `run` under `in_force`, with
-    /// `unknowns` not known before the script runs (APP-001): its protected
-    /// paths, then its policy, as `check` decides. Nothing is recorded or
-    /// allowed.
-    pub(crate) async fn preview(
+    /// The arguments of `call`, a plan's site, that are not in `unknowns`,
+    /// read for the paths `in_force` protects: what
+    /// [`preview`](Self::preview) takes, and ended before the taint it is
+    /// previewed with is read (#823).
+    pub(crate) async fn read_site_paths(
         &self,
         in_force: &InForce,
         call: &Call,
+        unknowns: &Unknowns,
+    ) -> SitePathsRead {
+        self.gate.read_site_paths(in_force, call, unknowns).await
+    }
+
+    /// The gate's preview of `call` in `run` under `in_force`, with
+    /// `unknowns` not known before the script runs (APP-001): its protected
+    /// paths, read in `paths`, then its policy, as `check` decides. Nothing
+    /// is recorded or allowed.
+    pub(crate) fn preview(
+        &self,
+        in_force: &InForce,
+        call: &Call,
+        paths: &SitePathsRead,
         run: &RunState,
         unknowns: &Unknowns,
     ) -> Previewed {
-        self.gate.preview_call(in_force, call, run, unknowns).await
+        self.gate.preview_call(in_force, call, paths, run, unknowns)
+    }
+
+    /// The first step of a direct call's decision, taken right before its
+    /// run starts when it takes no wait: `arguments` read for the paths
+    /// protected now. So the read of its conversation at the run's start
+    /// (#373) comes after it, and stays the one its decision uses (#823).
+    /// `None` for arguments the gate reads off this thread: they are read
+    /// once the call has its record, so a call cut off meanwhile is in the
+    /// journal.
+    pub(crate) fn read_paths_here(&self, arguments: &Arc<Value>) -> Option<PathsRead> {
+        self.gate.read_paths_here(&self.policy(), arguments)
+    }
+
+    /// Run `run_id`'s conversation is read again for its direct call's
+    /// decision: the read at its start came before the call's arguments
+    /// were read for protected paths (#823). The denials the start read
+    /// found go with it: the next read replaces them, and one that fails
+    /// refuses the call.
+    fn drop_start_read(&self, run_id: &str) {
+        if let Some(conversation) = lock(&self.run_conversations).get_mut(run_id) {
+            conversation.joined_read = false;
+        }
     }
 
     /// One call of a run: checked against its tool's input schema,
@@ -2955,7 +2995,7 @@ impl Calls {
     pub(crate) async fn call(
         &self,
         call: Dispatch<'_>,
-        arguments: Value,
+        arguments: impl Into<Arc<Value>> + Send,
         shape: impl FnOnce(CallToolResult) -> Shaped + Send,
     ) -> CallEnd {
         match crate::stack::boxed(|| self.begin(call, arguments)).await {
@@ -2970,7 +3010,12 @@ impl Calls {
     /// record and the gate's first decision, nothing sent. A batch decides
     /// every call this way before it finishes any (EXE-006, ruling 1 on
     /// #229). A call refused before the gate ends here.
-    pub(crate) async fn begin<'a>(&self, call: Dispatch<'a>, arguments: Value) -> Started<'a> {
+    pub(crate) async fn begin<'a>(
+        &self,
+        call: Dispatch<'a>,
+        arguments: impl Into<Arc<Value>> + Send,
+    ) -> Started<'a> {
+        let arguments: Arc<Value> = arguments.into();
         // One value for the whole call: its labels, its grants, the gate's
         // decision and the request an ask makes are all of the policy in
         // force when the call begins (GAT-009).
@@ -2989,6 +3034,7 @@ impl Calls {
             suspend,
             resume,
             recorded,
+            paths,
         } = call;
         let namespaced = format!("{server}.{}", tool.name);
         let begun = Instant::now();
@@ -3010,9 +3056,15 @@ impl Calls {
             _ => None,
         };
         if let Some(error) = refused {
-            let call =
-                RejectedCall::new(run_id, seq, &namespaced, arguments, error.code().as_str())
-                    .caller(caller);
+            drop(paths);
+            let call = RejectedCall::new(
+                run_id,
+                seq,
+                &namespaced,
+                Arc::unwrap_or_clone(arguments),
+                error.code().as_str(),
+            )
+            .caller(caller);
             self.journal.rejected(call).await;
             log_call(
                 run_id,
@@ -3066,11 +3118,12 @@ impl Calls {
                     return Started::Ended(CallEnd::Failed(error));
                 }
                 Err(error) => {
+                    drop(paths);
                     let call = RejectedCall::new(
                         run_id,
                         seq,
                         &namespaced,
-                        arguments,
+                        Arc::unwrap_or_clone(arguments),
                         error.code().as_str(),
                     )
                     .caller(caller);
@@ -3104,10 +3157,16 @@ impl Calls {
             .await
         {
             let error = self.schema_error(name, server, refusal);
-            let call =
-                RejectedCall::new(run_id, seq, &namespaced, arguments, error.code().as_str())
-                    .caller(caller)
-                    .reason("schema");
+            drop(paths);
+            let call = RejectedCall::new(
+                run_id,
+                seq,
+                &namespaced,
+                Arc::unwrap_or_clone(arguments),
+                error.code().as_str(),
+            )
+            .caller(caller)
+            .reason("schema");
             self.journal.rejected(call).await;
             log_call(
                 run_id,
@@ -3169,7 +3228,8 @@ impl Calls {
         // resumed run's call that asked has its record from before the run
         // was suspended, checked to be this call (A1 of the review of #280):
         // it admits this decision too, and no second record is written (A6).
-        let record = CallRecord::new(run_id, seq, &namespaced, arguments.clone()).caller(caller);
+        let record =
+            CallRecord::new(run_id, seq, &namespaced, Value::clone(&arguments)).caller(caller);
         if resume.is_some() {
             self.journal.readmit(record).await;
         } else {
@@ -3233,17 +3293,22 @@ impl Calls {
         // of #289).
         let tool_hash = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(tool));
         let policy_hash = in_force.hash().to_string();
-        let (state, floor) = self
-            .decision_state(
-                run_id,
-                seq,
-                caller,
-                claim,
-                &namespaced,
-                &tool_hash,
-                &policy_hash,
-            )
-            .await;
+        // #823: the call's protected-path check, then the state, then the
+        // decision. The check of a large call takes a while, and what the
+        // decision uses can change meanwhile. A small direct call's was
+        // made before its run started. Any other's, or one made for other
+        // paths than are protected now, is made here, after the call's
+        // record, and the read at the run's start is not used.
+        let paths = match paths {
+            Some(paths) if paths.is_of(&in_force, call.shared_args()) => paths,
+            _ => {
+                let paths = self.gate.read_paths(&in_force, call.shared_args()).await;
+                if caller != Caller::Code {
+                    self.drop_start_read(run_id);
+                }
+                paths
+            }
+        };
         // GAT-009: a call decided under another policy than the one a
         // person was shown its question under names that one too: its
         // run's approved plan's, or, for a resumed call, its request's,
@@ -3279,6 +3344,18 @@ impl Calls {
                 resumed = Some(shown.map_or(Shown::Nothing, Shown::Read));
             }
         }
+        let (state, floor) = self
+            .decision_state(
+                &paths,
+                run_id,
+                seq,
+                caller,
+                claim,
+                &namespaced,
+                &tool_hash,
+                &policy_hash,
+            )
+            .await;
         // APP-001: a site of the run's approved plan that binds this call
         // answers its ask, and is spent; a resumed call asked already, so
         // no plan covers it. Decided before the check, so the ask's one
@@ -3289,7 +3366,7 @@ impl Calls {
         let mut planned = None;
         if let (Some(approver), None, Some(plan)) = (&self.approver, resume, self.plan_of(run_id))
             && plan_known
-            && let Some(asking) = self.gate.asking(&in_force, &call, &state).await
+            && let Some(asking) = self.gate.asking(&in_force, &call, &paths, &state)
         {
             let engine = approver.engine();
             let called = Called {
@@ -3331,12 +3408,12 @@ impl Calls {
         if let (Some(approval_id), Some(hold)) = (resume, hold)
             && self.approver.is_some()
             && !refused_before
-            && self.gate.asking(&in_force, &call, &state).await.is_none()
+            && self.gate.asking(&in_force, &call, &paths, &state).is_none()
         {
             self.journal_answer_once(run_id, approval_id, Some(hold), None)
                 .await;
         }
-        let outcome = self.gate.check(&in_force, &call, &state).await;
+        let outcome = self.gate.check(&in_force, &call, &paths, &state).await;
         // Nobody can be asked about arguments whose request the store could
         // not keep (#588): the call is refused for them, before a request is
         // made, and a batch's other calls go on. A resumed call asked
@@ -3413,6 +3490,7 @@ impl Calls {
             floor,
             resume,
             planned,
+            paths,
             outcome,
         }))
     }
@@ -3474,6 +3552,7 @@ impl Calls {
             floor,
             resume,
             planned,
+            mut paths,
             outcome,
         } = begun;
         let ended = Resolved::Ended;
@@ -3759,8 +3838,13 @@ impl Calls {
                         call = call.asked_under(asked);
                     }
                     call = call.answering(ticket.decision().id.clone());
+                    // The same order as for its first decision (#823).
+                    if !paths.is_of(&in_force, call.shared_args()) {
+                        paths = self.gate.read_paths(&in_force, call.shared_args()).await;
+                    }
                     let (state, now_floor) = self
                         .decision_state(
+                            &paths,
                             run_id,
                             seq,
                             caller,
@@ -3771,7 +3855,7 @@ impl Calls {
                         )
                         .await;
                     floor = now_floor;
-                    match self.gate.check(&in_force, &call, &state).await {
+                    match self.gate.check(&in_force, &call, &paths, &state).await {
                         Outcome::NeedsApproval(again) => {
                             let now_asking = Self::asking_of(&in_force, &again.decision().rules);
                             if now_asking.iter().all(|rule| shown.contains(rule)) {
@@ -4986,6 +5070,8 @@ pub(crate) struct Begun<'a> {
     /// The conversation's taint the gate decided this call with: the
     /// run's floor, which a run stored at this call keeps (GAT-005, J2).
     floor: Vec<String>,
+    /// The read of its arguments for protected paths it was decided with.
+    paths: PathsRead,
     /// The request a resumed run's pending call asked before.
     resume: Option<&'a str>,
     /// The approved plan whose bound site answered this call's ask
@@ -5136,7 +5222,6 @@ fn denied_end(
 }
 
 /// A call to make: which run it belongs to and where, and to what.
-#[derive(Clone, Copy)]
 pub(crate) struct Dispatch<'a> {
     pub(crate) run_id: &'a str,
     /// Its number in the run, from 1.
@@ -5175,6 +5260,11 @@ pub(crate) struct Dispatch<'a> {
     /// then on, a call cut off with its run is abandoned (K3 of the review
     /// of #285). A call refused before the gate is never told.
     pub(crate) recorded: Option<&'a dyn OnRecord>,
+    /// The read of its arguments for protected paths, made right before its
+    /// run started ([`Calls::read_paths_here`]; #823): a small direct
+    /// call's. `None` for a large one, a script's and a resumed one, whose
+    /// arguments, and then their conversation, are read for the decision.
+    pub(crate) paths: Option<PathsRead>,
 }
 
 /// What [`Dispatch::recorded`] tells: that call `seq`, as its caller named
@@ -6223,6 +6313,7 @@ fn current(claims: &HashMap<String, u64>, run_id: &str, claim: Option<ClaimToken
 #[cfg(test)]
 mod tests {
     use super::*;
+    use callgate_testkit::gate::FixedState as _;
 
     /// N1 and N2 of the architect's reviews of #396: `not_sent_in_time` is
     /// true whether the server held the call or the call was decided too
@@ -7073,7 +7164,7 @@ mod tests {
         let in_force = InForce::of(policy);
         let gate = Gate::new(Arc::new(callgate_gate::MemoryDecisionLog::new()));
         match gate
-            .check(
+            .check_fixed(
                 &in_force,
                 &Call::new(tool, json!({})),
                 &RunState::new("run_1"),
@@ -8640,6 +8731,7 @@ mod tests {
             suspend: None,
             resume: None,
             recorded: None,
+            paths: None,
         }
     }
 
@@ -8667,13 +8759,119 @@ mod tests {
         let store = Arc::new(Counted::default());
         let (calls, named) = seeded(&store, "chat-d1").await;
         let tool = ping_tool();
+        let arguments = Arc::new(json!({}));
+        let paths = calls.read_paths_here(&arguments);
         let run_id = calls.start("direct", &named, None).await;
-        let _decided = calls.begin(direct_call(&run_id, &tool), json!({})).await;
+        let call = Dispatch {
+            paths,
+            ..direct_call(&run_id, &tool)
+        };
+        let _decided = calls.begin(call, arguments).await;
         assert_eq!(
             store.take(),
             (1, 0),
             "a direct call, to its decision: (reads, writes)"
         );
+    }
+
+    /// #823, #373: what a direct call, made whole by [`Calls::run`], reads
+    /// of its conversation up to its refusal. A small one's arguments are
+    /// read for protected paths right before its start, so the start's read
+    /// is the only one. A large one's are read off the thread, after its
+    /// record, and then its conversation once more.
+    #[tokio::test]
+    async fn gat_005_a_large_direct_call_alone_reads_its_conversation_twice() {
+        struct Whole;
+
+        impl direct::Shaper for Whole {
+            fn shape(
+                &self,
+                _calls: &Calls,
+                _run_id: &str,
+                _name: &str,
+                _tool: &Tool,
+                result: CallToolResult,
+                _from: &CallContext,
+            ) -> Shaped {
+                Shaped::whole(result)
+            }
+
+            fn offers_resume_run(&self) -> bool {
+                false
+            }
+        }
+
+        let large = "x".repeat(callgate_gate::protected::OFFLOAD_BYTES);
+        for (arguments, reads) in [(json!({}), 1), (json!({"pad": large}), 2)] {
+            let store = Arc::new(Counted::default());
+            let (mut calls, named) = seeded(&store, "chat-d1").await;
+            calls.gate = Gate::new(calls.journal().clone())
+                .offloading(Arc::new(crate::protected::BlockingThreads));
+            let protected =
+                InForce::clone(&calls.policy()).protecting(callgate_gate::ProtectedPaths::new(
+                    ["/p/callgate.toml".to_owned()],
+                    [],
+                    "/p".to_owned(),
+                    None,
+                ));
+            calls.put_in_force(protected);
+            let tool = ping_tool();
+            let answer = calls
+                .run(
+                    "direct",
+                    "svc.ping",
+                    "svc",
+                    (&tool, None),
+                    arguments,
+                    &named,
+                    None,
+                    &Whole,
+                )
+                .await;
+            // No rule allows it, so nothing is sent.
+            assert_eq!(answer.is_error, Some(true), "{answer:?}");
+            assert_eq!(store.take().0, reads, "reads of the conversation");
+        }
+    }
+
+    /// #823: the read at a direct call's start is its decision's only when
+    /// the call's arguments were read for protected paths before it. Where
+    /// they were not, or the paths protected changed since, they are read
+    /// for the paths protected now, and then the conversation is read again.
+    #[tokio::test]
+    async fn gat_005_a_start_read_older_than_the_path_check_is_not_decided_with() {
+        for how in ["not checked before", "the protected paths changed"] {
+            let store = Arc::new(Counted::default());
+            let (calls, named) = seeded(&store, "chat-d1").await;
+            let tool = ping_tool();
+            let arguments = Arc::new(json!({"path": "/p/callgate.toml"}));
+            let paths = match how {
+                "not checked before" => None,
+                _ => calls.read_paths_here(&arguments),
+            };
+            let run_id = calls.start("direct", &named, None).await;
+            let protected =
+                InForce::clone(&calls.policy()).protecting(callgate_gate::ProtectedPaths::new(
+                    ["/p/callgate.toml".to_owned()],
+                    [],
+                    "/p".to_owned(),
+                    None,
+                ));
+            calls.put_in_force(protected);
+            let call = Dispatch {
+                paths,
+                ..direct_call(&run_id, &tool)
+            };
+            let decided = calls.begin(call, arguments).await;
+            assert_eq!(store.take(), (2, 0), "{how}: (reads, writes)");
+            let Started::Begun(begun) = decided else {
+                panic!("{how}: ended before its decision");
+            };
+            let Outcome::Denied(decision) = &begun.outcome else {
+                panic!("{how}: {:?}", begun.outcome);
+            };
+            assert_eq!(decision.code.as_deref(), Some("protected_path"), "{how}");
+        }
     }
 
     // --- GAT-009: one value per decision ------------------------------------------------
@@ -9365,6 +9563,8 @@ mod tests {
             .expect("the first denial");
         let named = CallContext::new().with_conversation(conversation);
         let tool = ping_tool();
+        let arguments = Arc::new(json!({}));
+        let paths = calls.read_paths_here(&arguments);
 
         let run_id = calls.start("direct", &named, None).await;
         store
@@ -9375,9 +9575,11 @@ mod tests {
         // Decided on one denial, the call is allowed and goes on to its
         // dispatch: these `Calls` have no server, so it fails there
         // (`internal_error`), which no conversation counts.
-        let first = calls
-            .call(direct_call(&run_id, &tool), json!({}), Shaped::whole)
-            .await;
+        let call = Dispatch {
+            paths,
+            ..direct_call(&run_id, &tool)
+        };
+        let first = calls.call(call, arguments, Shaped::whole).await;
         match &first {
             CallEnd::Denied(error) => {
                 panic!("this request counted a denial recorded after its start: {error}")

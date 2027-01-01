@@ -1049,6 +1049,7 @@ impl ToolHost for ReplayHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use callgate_testkit::gate::FixedState as _;
 
     fn call_entry(tool: &str, data: Value) -> Entry {
         let mut data = data;
@@ -1120,7 +1121,7 @@ mod tests {
             let record = CallRecord::new(RUN, seq, "svc.refund", arguments.clone());
             journal.call(record).await;
             let call = Call::new("svc.refund", arguments).sequence(seq);
-            gate.check(&in_force, &call, &RunState::new(RUN).calls(seq - 1))
+            gate.check_fixed(&in_force, &call, &RunState::new(RUN).calls(seq - 1))
                 .await;
         }
         let error = json!({"code": "invalid_arguments"});

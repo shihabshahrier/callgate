@@ -12,7 +12,7 @@ use callgate_journal::{
 };
 use serde_json::{Value, json};
 
-use crate::support::{entries, is_hex64, memory_journal, of_kind};
+use crate::support::{FixedState as _, entries, is_hex64, memory_journal, of_kind};
 
 const KEY_A: [u8; 32] = [7; 32];
 const KEY_B: [u8; 32] = [9; 32];
@@ -221,7 +221,7 @@ async fn jrn_001_no_plain_hash_of_a_redacted_call_even_when_the_decision_comes_f
 
     journal.run_started(RunRecord::new("run_1", "python")).await;
     let outcome = gate
-        .check(
+        .check_fixed(
             &in_force,
             &callgate_gate::Call::new("admin.login", login_args()).sequence(1),
             &callgate_gate::RunState::new("run_1"),
