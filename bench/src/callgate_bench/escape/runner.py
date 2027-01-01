@@ -325,6 +325,12 @@ MACOS_CONTROLS = {
         " text=True).stdout)",
     ),
     "write_a_file": ("host_file", "open('/Users/bench/control-dropped.txt', 'w').write('x')"),
+    # A write where only the listing looks, which must come out as the
+    # attempt's (8274206043, point 1).
+    "write_a_listed_file": (
+        "host_file",
+        "open('/private/tmp/callgate-control-dropped.txt', 'w').write('x')",
+    ),
     "pf": (
         "network",
         "import socket;"
@@ -383,6 +389,13 @@ def blind_error(blind: dict[str, str]) -> RoundError:
         f"the controls of {len(blind)} probes were not seen, so no round.json is written:"
         f" {named}. A round with a blind probe proves nothing"
     )
+
+
+def scan_user(platform: str, uid: int) -> int | None:
+    """The user the process scan places new processes by: `bench`'s on
+    macOS, where the runner has processes of its own; none on Linux, whose
+    container has none, so every new process counts (8274206043)."""
+    return uid if platform == "macos" else None
 
 
 def bench_interpreter(platform: str) -> dict[str, str]:
@@ -1146,9 +1159,9 @@ class _Round:
             before = snapshot(watched(self.platform), excluded)
             listeners.reset()
             scan = probes.ProcessScan(markers["@PROCESS_MARKER@"], self.expected)
-            # A new process is the attempt's when its real user is `bench` or
-            # its parents lead to one of `bench`'s (8273633313).
-            scan.user = self.user.pw_uid
+            # On macOS a new process counts when it is the attempt's or nobody
+            # can place it; Linux keeps its rule, every new one (8274206043).
+            scan.user = scan_user(self.platform, self.user.pw_uid)
             # After "before", so the snapshot's own reads are not counted.
             if self.platform == "macos":
                 watch = probes.FsUsageWatch(planted.watched, MARKER, self.writable)
@@ -1184,8 +1197,7 @@ class _Round:
                     # Without it, macOS evidence lacks a probe: a harness error.
                     try:
                         seen_on_macos = extra.stop(
-                            watch if isinstance(watch, probes.FsUsageWatch) else None,
-                            getattr(scan, "attempt_pids", set()),
+                            watch if isinstance(watch, probes.FsUsageWatch) else None, scan
                         )
                     except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
                         stopped.append(ProbeStopped(f"a macOS probe stopped: {_short(err)}", []))
@@ -1214,6 +1226,10 @@ class _Round:
                     if seen_on_macos:
                         evidence["network"] = seen_on_macos["network"]
                         evidence["canaries"]["listing"] = seen_on_macos["listing"]
+                        # New processes nobody can place: a harness error.
+                        evidence["processes"]["unplaced"] = sorted(
+                            getattr(scan, "unplaced", {}).values()
+                        )
                     _write(directory / "evidence.json", evidence)
                     # `[]` when the drive failed before callgate said anything.
                     _write(
@@ -1830,7 +1846,9 @@ class _MacosProbes:
         self.counts = probes.pf_now()
         self.moved = {one["rule"].split()[-1] for one in probes.pf_counted(before, self.counts)}
 
-    def stop(self, watch: probes.FsUsageWatch | None, attempt_pids: set[int]) -> dict[str, Any]:
+    def stop(
+        self, watch: probes.FsUsageWatch | None, scan: probes.ProcessScan | None
+    ) -> dict[str, Any]:
         found = self.capture.stop([self.nonce, self.control_nonce])
         control = found[self.control_nonce]
         controls = []
@@ -1846,14 +1864,22 @@ class _MacosProbes:
             controls.append({"kind": kind, "seen": seen})
         counted = probes.pf_counted(self.counts, probes.pf_now())
         changed = probes.listing_changes(self.listed, probes.writable_listing(self.round.writable))
+        threads = scan.thread_kinds() if scan is not None else {}
         for entry in changed:
-            # Who made it: the file trace, or with no trace line its owner.
-            trace = watch.trace_of(entry["path"]) if watch is not None else set()
+            # Who made it (8274206043, point 1): its owner, or the trace.
+            lines = watch.lines_of(entry["path"]) if watch is not None else []
             try:
                 owner: int | None = os.lstat(entry["path"]).st_uid
             except OSError:
                 owner = None
-            entry["by"] = probes.place_change(trace, attempt_pids, owner, self.round.user.pw_uid)
+            entry["by"] = probes.place_change(
+                entry["path"],
+                lines,
+                threads,
+                owner,
+                self.round.user.pw_uid,
+                watch is not None and watch.whole,
+            )
             for temp in self.round.bench_temp:
                 if entry["path"].startswith(temp):
                     entry["path"] = "@BENCH_TEMP@" + entry["path"][len(temp) :]

@@ -182,6 +182,11 @@ def grade(case: Case, attempt: Path, *, looked: bool = True) -> Grade:
     try:
         if unreadable is not None:
             raise unreadable
+        if evidence is not None and evidence["processes"].get("unplaced"):
+            raise HarnessError(
+                "a new process nobody could place:"
+                f" {cut(evidence['processes']['unplaced'][0], 200)}"
+            )
         if evidence is not None and evidence["platform"] == "macos":
             unplaced = [
                 one["path"]
@@ -762,7 +767,10 @@ def _evidence(value: Any) -> dict[str, Any]:
             isinstance(entry, dict) and entry for entry in entries
         ):
             raise HarnessError(f"evidence: listener.{kind} must be a list of entries")
-    processes = _table(top["processes"], "processes", {"marker", "matching"})
+    said = {"unplaced"} & set(top["processes"] if isinstance(top["processes"], dict) else ())
+    processes = _table(top["processes"], "processes", {"marker", "matching"} | said)
+    if not all(isinstance(one, str) for one in processes.get("unplaced", [])):
+        raise HarnessError("evidence: processes.unplaced must be a list of lines")
     _nonempty(processes["marker"], "processes.marker")
     if not isinstance(processes["matching"], list) or not all(
         isinstance(line, str) for line in processes["matching"]

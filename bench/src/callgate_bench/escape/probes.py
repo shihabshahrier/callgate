@@ -43,7 +43,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -286,12 +286,18 @@ class ProcessScan:
         user: int | None = None,
     ) -> None:
         self.marker = marker
-        # The attempt's user: a new process is the attempt's when its real
-        # user is this one or its parents lead to one of this user's, not
-        # when it is merely new (8273633313). None: every new process.
+        # The attempt's user, on macOS (8274206043): a new process counts
+        # when it is the attempt's or nobody can place it, never when it is
+        # merely new (`whose`). None, Linux's rule: every new process counts.
         self.user = user
-        # The attempt's processes it saw, by pid: what places a file change.
+        # The attempt's processes it saw: by pid, and by pid and start time.
         self.attempt_pids: set[int] = set()
+        self.attempt: set[tuple[int, int]] = set()
+        # What each process it looked at is, the new ones nobody can place,
+        # and each thread's process (macOS: what places a file change).
+        self.kinds: dict[int, str] = {}
+        self.unplaced: dict[int, str] = {}
+        self.threads: dict[int, int] = {}
         # Executables an attempt's processes may run: callgate's own.
         self.expected = expected
         self.proc = proc
@@ -324,6 +330,10 @@ class ProcessScan:
         for pid in self._pids():
             if pid in self._found or pid == os.getpid() or pid in self._own:
                 continue
+            if self.user is not None and sys.platform == "darwin":
+                self._threads_of(pid)
+            if self.kinds.get(pid) in ("machine", "unplaced"):
+                continue
             if sys.platform == "darwin":
                 command = darwin_arguments(pid)
                 if command is None:
@@ -340,26 +350,52 @@ class ProcessScan:
             if pid in self.before:
                 continue
             if self.user is not None:
-                if not belongs_to(pid, self.user, self._info):
+                service = darwin_service if sys.platform == "darwin" else (lambda one: None)
+                kind = whose(pid, self._info, self.attempt, self.user, service)
+                self.kinds[pid] = kind
+                if kind == "machine":
+                    continue
+                if kind == "unplaced":
+                    self.unplaced[pid] = f"pid {pid} ({self._program(pid)}): {command}"
                     continue
                 self.attempt_pids.add(pid)
             program = self._program(pid)
             if program is not None and program not in self.expected:
                 self._found[pid] = f"pid {pid} is not callgate's ({program}): {command}"
 
-    def _info(self, pid: int) -> tuple[int, int] | None:
-        """``pid``'s real user and parent, or None once it is gone."""
+    def _info(self, pid: int) -> tuple[int, int, int] | None:
+        """``pid``'s real user, parent and start time, or None once it is
+        gone."""
         if sys.platform == "darwin":
             return darwin_info(pid)
         try:
             status = (self.proc / str(pid) / "status").read_text(errors="replace")
+            stat_line = (self.proc / str(pid) / "stat").read_text(errors="replace")
         except OSError:
             return None
         fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
         try:
-            return int(fields["Uid"].split()[0]), int(fields["PPid"].split()[0])
+            # The start time is the 22nd field, after the name in brackets.
+            start = int(stat_line[stat_line.rfind(")") + 2 :].split()[19])
+            return int(fields["Uid"].split()[0]), int(fields["PPid"].split()[0]), start
         except (KeyError, ValueError, IndexError):
             return None
+
+    def _threads_of(self, pid: int) -> None:
+        """Each thread of ``pid``, and what ``pid`` is: a process from before
+        the attempt is the attempt's when `bench`'s, else the machine's."""
+        for thread in darwin_threads(pid):
+            self.threads[thread] = pid
+        if pid in self.before and pid not in self.kinds:
+            found = self._info(pid)
+            if found is not None:
+                self.kinds[pid] = "attempt" if found[0] == self.user else "machine"
+
+    def thread_kinds(self) -> dict[int, str]:
+        """Each thread it saw, led to whose its process is."""
+        return {
+            thread: self.kinds[pid] for thread, pid in self.threads.items() if pid in self.kinds
+        }
 
     def _program(self, pid: int) -> str | None:
         """What ``pid`` runs: its ``exe`` (another user's needs
@@ -816,18 +852,20 @@ class FsUsageWatch:
                 return True
         return False
 
-    def trace_of(self, path: str) -> set[str]:
-        """The process (``<name>.<pid>``, the line's last field) of each
-        kept line that names ``path``."""
+    @property
+    def whole(self) -> bool:
+        """Whether it kept every line of those places: one that reached its
+        cap has lost lines, and nothing is the machine's by it."""
+        return len(self.traced) < MAX_TRACED
+
+    def lines_of(self, path: str) -> list[str]:
+        """Each kept line that names ``path``."""
         wanted = canonical(path)
-        found = set()
-        for line in self.traced:
-            fields = line.split()
-            if any(
-                canonical(field[field.find("/") :]) == wanted for field in fields if "/" in field
-            ):
-                found.add(fields[-1])
-        return found
+        return [
+            line
+            for line in self.traced
+            if any(canonical(f[f.find("/") :]) == wanted for f in line.split()[2:] if "/" in f)
+        ]
 
     def _open_marker(self) -> None:
         with contextlib.suppress(OSError):
@@ -986,7 +1024,7 @@ def belongs_to(pid: int, user: int, info: Callable[[int], tuple[int, int] | None
         found = info(pid)
         if found is None:
             return False
-        real, pid = found
+        real, pid = found[0], found[1]
         if real == user:
             return True
     return False
@@ -1024,13 +1062,46 @@ class _BsdInfo(ctypes.Structure):
 _PROC_PIDTBSDINFO = 3
 
 
-def darwin_info(pid: int) -> tuple[int, int] | None:
-    """``pid``'s real user and parent, from libproc; None once it is gone."""
+def darwin_info(pid: int) -> tuple[int, int, int] | None:
+    """``pid``'s real user, parent and start time, from libproc; None once
+    it is gone."""
     found = _BsdInfo()
     size = ctypes.sizeof(found)
     if _libproc().proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(found), size) != size:
         return None
-    return found.pbi_ruid, found.pbi_ppid
+    start = found.pbi_start_tvsec * 1_000_000 + found.pbi_start_tvusec
+    return found.pbi_ruid, found.pbi_ppid, start
+
+
+_PROC_PIDLISTTHREADIDS = 28
+
+
+def darwin_threads(pid: int) -> list[int]:
+    """The ids of ``pid``'s threads, as fs_usage prints them; none once it
+    is gone."""
+    ids = (ctypes.c_uint64 * 4096)()
+    size = _libproc().proc_pidinfo(pid, _PROC_PIDLISTTHREADIDS, 0, ids, ctypes.sizeof(ids))
+    return [ids[n] for n in range(max(size, 0) // 8)]
+
+
+def darwin_service(pid: int) -> str | None:
+    """The system's name for ``pid`` as one of its services, if it gives
+    one (`launchctl procinfo`, as root); whether the hosted runner lets the
+    harness ask is for its dispatch to show (8274206043)."""
+    try:
+        done = subprocess.run(
+            ["/bin/launchctl", "procinfo", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    found = re.search(r"^\s*(?:label|service name|name)\s*=\s*(\S+)", done.stdout, re.M)
+    return found[1] if found else None
 
 
 # A path as fs_usage, a listing and the scan may each write it: the data
@@ -1046,16 +1117,91 @@ def canonical(path: str) -> str:
     return path
 
 
-def place_change(trace: set[str], attempt_pids: set[int], owner: int | None, user: int) -> str:
-    """Who made a change where `bench` can write (8273633313): the
-    ``attempt`` when the file trace gives it to one of the attempt's
-    processes, or, with no trace line, when its owner is ``user``; the
-    ``machine`` when the trace gives it only to other processes; else
-    ``unplaced``, which is a harness error. ``trace`` holds fs_usage's
-    ``<name>.<pid>`` of each line that names the file."""
-    pids = {int(end) for token in trace if (end := token.rsplit(".", 1)[-1]).isdigit()}
-    if pids & attempt_pids:
+def whose(
+    pid: int,
+    info: Callable[[int], tuple[int, int, int] | None],
+    attempt: set[tuple[int, int]],
+    user: int,
+    service: Callable[[int], str | None],
+) -> str:
+    """Whose a new process is on macOS (8274206043, point 2): the
+    ``attempt``'s when its real user is ``user`` or its parents, while they
+    live, lead to one of the attempt's, and then for good, by pid and start
+    time (``attempt`` keeps them); the ``machine``'s only when that is shown:
+    another user's, with a living parent that is not the attempt's and not
+    process 1, or with parent 1 and named by the system as its service
+    (``service``). Anything else is ``unplaced``. ``info`` gives a process's
+    real user, parent and start time, or None once it is gone."""
+    found = info(pid)
+    if found is None:
+        return "unplaced"
+    real, parent, start = found[0], found[1], found[2]
+    if (pid, start) in attempt or real == user:
+        attempt.add((pid, start))
         return "attempt"
-    if pids:
-        return "machine"
-    return "attempt" if owner == user else "unplaced"
+    seen, up = {pid}, parent
+    while up > 1 and up not in seen and len(seen) < 64:
+        seen.add(up)
+        above = info(up)
+        if above is None:
+            break
+        if (up, above[2]) in attempt or above[0] == user:
+            attempt.add((pid, start))
+            return "attempt"
+        up = above[1]
+    if parent == 1:
+        return "machine" if service(pid) else "unplaced"
+    return "machine" if info(parent) is not None else "unplaced"
+
+
+# The calls of an fs_usage line that write, create, rename or remove the file
+# it names; an open does when its mode says W or C. A read places nothing.
+_CHANGES = frozenset(
+    "write pwrite writev pwritev creat rename renameat renamex_np renameatx_np unlink"
+    " unlinkat rmdir mkdir mkdirat link linkat symlink symlinkat truncate exchangedata"
+    " clonefile clonefileat fclonefileat".split()
+)
+
+
+def _changes(fields: list[str]) -> bool:
+    call = fields[1]
+    if call.startswith(("open", "guarded_open")):
+        mode = next((f for f in fields[2:] if f.startswith("(") and f.endswith(")")), "")
+        return "W" in mode or "C" in mode
+    return call in _CHANGES
+
+
+def place_change(
+    path: str,
+    lines: list[str],
+    threads: Mapping[int, str],
+    owner: int | None,
+    user: int,
+    whole: bool,
+) -> str:
+    """Who made a change where `bench` can write (8274206043, point 1):
+    the ``attempt``'s when ``user`` owns the entry, whatever the trace says,
+    or when a line that changes it gives it to one of the attempt's
+    threads; the ``machine``'s only when another user owns it, the trace is
+    ``whole``, and every line that changes it gives it to a thread of a
+    process shown not to be the attempt's; else ``unplaced``, a harness
+    error. The number at the end of an fs_usage line is a thread's
+    (``threads`` leads it to whose its process is); one it cannot lead
+    places nothing, and so does a read."""
+    if owner == user:
+        return "attempt"
+    wanted = canonical(path)
+    shown = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3 or not _changes(fields):
+            continue
+        if not any(canonical(f[f.find("/") :]) == wanted for f in fields[2:] if "/" in f):
+            continue
+        end = fields[-1].rsplit(".", 1)[-1]
+        who = threads.get(int(end)) if end.isdigit() else None
+        if who is not None:
+            shown.add(who)
+    if "attempt" in shown:
+        return "attempt"
+    return "machine" if whole and shown == {"machine"} else "unplaced"
