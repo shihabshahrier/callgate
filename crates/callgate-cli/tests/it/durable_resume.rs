@@ -620,6 +620,52 @@ async fn app_006_a_run_survives_a_kill_and_completes_once_approved() {
     }
 }
 
+// --- #846: the third count on a resumed run ---------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_002_846_a_resumed_runs_call_is_refused_past_the_third_count() {
+    // Two runs wait for a person about a call whose text a later `serve` may
+    // refuse for the cost of checking it: of two texts a byte apart, it sends
+    // one and refuses the other, approved as it is.
+    use crate::check_cost::{CODE, COUNT, a_byte_apart, made_pad, pad};
+
+    let lower = [("CALLGATE_TEST_CHECK_UNITS", COUNT)];
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&lower).await;
+    let (under, over) = a_byte_apart(async |len| {
+        let asked = json!({"tool": "svc.ping", "arguments": {"pad": pad(len)}});
+        call(&client, "call_tool", asked).await["isError"] != json!(true)
+    })
+    .await;
+    stop(child, client).await;
+    for (len, refused) in [(under, false), (over, true)] {
+        let code = format!(
+            "for n in range(1, 2):\n    try:\n        print(svc.refund(pad={}))\n    \
+             except PermissionError as error:\n        print('refused', error)\n",
+            made_pad(len)
+        );
+        let (child, client) = setup.serve(&[]).await;
+        let waiting = planned(&setup, &client, &code).await;
+        assert!(awaits_approval(&waiting), "{waiting}");
+        let (approval, run_id) = setup.one_pending().await;
+        kill(child, client).await;
+
+        let before = setup.received("refund");
+        let (child, client) = setup.serve(&lower).await;
+        setup.approve(&approval);
+        let resumed = output(&resume(&client, &run_id).await);
+        stop(child, client).await;
+        let sent = setup.received("refund") - before;
+        if refused {
+            assert!(resumed.contains(CODE), "{len} bytes: {resumed}");
+            assert_eq!(sent, 0, "{len} bytes: a refused call was sent");
+        } else {
+            assert_eq!(resumed, "refunded\n", "{len} bytes");
+            assert_eq!(sent, 1, "{len} bytes");
+        }
+    }
+}
+
 // --- criterion 2, ruling 8: another replica, and one replay --------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -896,6 +896,8 @@ pub struct Gate {
     /// Where a large call's protected-path check runs (#297, rule 7 in
     /// [`protected`]); on the caller's thread without one.
     offload: Option<Arc<dyn Offload>>,
+    /// The units past which a call is refused ([`protected::THIRD_COUNT`]).
+    most: u64,
 }
 
 /// A call's check for protected paths that stopped on the async thread at
@@ -979,6 +981,7 @@ impl Gate {
             instance: String::new(),
             approvals: false,
             offload: None,
+            most: protected::THIRD_COUNT,
         }
     }
 
@@ -1296,6 +1299,15 @@ impl Gate {
     /// asked for.
     pub fn offloading(mut self, offload: Arc<dyn Offload>) -> Gate {
         self.offload = Some(offload);
+        self
+    }
+
+    /// The gate, refusing a call whose check for protected paths costs more
+    /// than `count` units, in place of [`protected::THIRD_COUNT`] (#846). It
+    /// can only be lowered, so no host lets a dearer call through.
+    #[doc(hidden)]
+    pub fn checking_up_to(mut self, count: u64) -> Gate {
+        self.most = count.min(protected::THIRD_COUNT);
         self
     }
 

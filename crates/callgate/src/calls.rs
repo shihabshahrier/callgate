@@ -9605,6 +9605,71 @@ mod tests {
         assert_ne!(first, [""], "the conversation it names bounds it");
     }
 
+    /// #846: the arguments read again after an approval are held to the third
+    /// count as at the first read. The paths protected changed while the
+    /// request waited, and for those the same text costs more: one that
+    /// reaches the count is made, and one a byte longer is refused, with a
+    /// person's approval in hand.
+    #[tokio::test]
+    async fn gat_002_846_a_read_after_an_approval_is_refused_past_the_third_count() {
+        const COUNT: u64 = 400_000;
+        let paths = |dirs: usize| {
+            callgate_gate::ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                (0..dirs).map(|i| format!("/p/dir-{i}/state")),
+                "/p".to_owned(),
+                None,
+            )
+        };
+        let pad = |len: usize| json!({"pad": "a%b c/state ".repeat(len / 12 + 1)[..len]});
+        let units = |paths: &callgate_gate::ProtectedPaths, len| {
+            let units = callgate_gate::protected::Units::up_to(u64::MAX);
+            assert_eq!(paths.named_within(&pad(len), &units), Some(false));
+            units.done()
+        };
+        let (few, many) = (paths(1), paths(64));
+        let (mut under, mut over) = (1, 100_000);
+        assert!(units(&many, over) > COUNT);
+        while over - under > 1 {
+            let middle = usize::midpoint(under, over);
+            if units(&many, middle) > COUNT {
+                over = middle;
+            } else {
+                under = middle;
+            }
+        }
+        assert!(units(&few, over) < COUNT, "the first read ends under it");
+        for (len, refused) in [(under, false), (over, true)] {
+            let rules = [("refunds", "true", "ask")];
+            let (mut calls, _requests, run_id, request) =
+                approved_with(&rules, &CallContext::new(), pad(len)).await;
+            calls.gate = Gate::new(calls.journal().clone())
+                .approvals(true)
+                .checking_up_to(COUNT);
+            calls.put_in_force(policy_of(&[("second", "true", "ask")]).protecting(few.clone()));
+            let tool = ping_tool();
+            let begun = match calls
+                .begin(resumed_call(&run_id, &tool, &request), pad(len))
+                .await
+            {
+                Started::Begun(begun) => begun,
+                Started::Ended(end) => panic!("ended before its decision: {end:?}"),
+            };
+            calls.put_in_force(policy_of(&rules).protecting(many.clone()));
+            let resolved = calls.resolve(*begun, None).await;
+            let decisions = decisions_of(&calls, &run_id).await;
+            let last = decisions.last().expect("a decision");
+            let ready = matches!(resolved, Resolved::Ready(_));
+            assert_eq!(ready, !refused, "{len} bytes: {decisions:#?}");
+            let wanted = if refused {
+                json!("arguments_too_costly")
+            } else {
+                Value::Null
+            };
+            assert_eq!(last["code"], wanted, "{len} bytes: {decisions:#?}");
+        }
+    }
+
     /// GAT-009 (finding 7 of the read 8233240177; the ruling 8233327618): an
     /// approval counts without a new decision only when the policy the
     /// person was shown, the policy the call was decided under and the

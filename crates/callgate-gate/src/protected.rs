@@ -219,6 +219,10 @@ pub const FIRST_COUNT: u64 = 250_000;
 /// about 10 ms of work at the dearest rate measured.
 pub const SECOND_COUNT: u64 = 2_500_000;
 
+/// The count past which a call is refused, in [`Units`] (#846): what checking
+/// one call may cost.
+pub const THIRD_COUNT: u64 = 12_500_000_000;
+
 /// What a reading may not hold anywhere (rule 4).
 const LINKS: [&str; 5] = ["/proc/", "/dev/fd", "/dev/std", "/dev/tcp", "/dev/udp"];
 
