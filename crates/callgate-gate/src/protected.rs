@@ -307,7 +307,11 @@ impl ProtectedPaths {
         if self.is_empty() || text.is_empty() {
             return false;
         }
-        self.names_as_one(text) || words(text).any(|word| self.names_as_one(word))
+        self.names_as_one(text)
+            || words(text).any(|word| {
+                count(Work::Word, word.len());
+                self.names_as_one(word)
+            })
     }
 
     /// Whether any reading of `text`, read as one string, names a protected
@@ -324,6 +328,7 @@ impl ProtectedPaths {
 
     /// Whether one reading names a protected path (rules 3 to 6).
     fn reading_names(&self, reading: &str) -> bool {
+        count(Work::Reading, reading.len());
         // A C reader stops at the first NUL (rule 6); without one, the cut
         // is the reading itself.
         let cut = reading.split('\0').next().unwrap_or("");
@@ -405,6 +410,7 @@ impl ProtectedPaths {
                 paths.extend(self.work_dirs.iter().map(|dir| format!("{dir}/{form}")));
             }
             paths.iter().any(|path| {
+                count(Work::Path, path.len());
                 starts_with_link(&lexical(path))
                     || starts_with_link(&lexical(&url_lexical(path)))
                     || passes_a_link(path)
@@ -549,6 +555,7 @@ impl ProtectedPaths {
     /// written for them. So the work is linear, as rule 7 says, and nothing
     /// is refused for its size.
     fn walk_reaches_a_dir(&self, form: &str) -> bool {
+        count(Work::Walk, form.len());
         let walk = &self.walk;
         let k = walk.cwd;
         let mut stack = Stack::new(form);
@@ -638,6 +645,7 @@ impl ProtectedPaths {
     /// its rest as it is and as an absolute path (WHATWG reads
     /// `file:p/state` as `/p/state`), whole and up to its first `?` or `#`.
     fn source_reaches_a_dir(&self, source: &str) -> bool {
+        count(Work::Source, source.len());
         if self.names_no_dir(source) {
             return false;
         }
@@ -731,6 +739,42 @@ impl ProtectedPaths {
         }
         starts
     }
+}
+
+/// What the check reads, by step, counted in bytes in test builds (#814,
+/// criterion 4): a row holds the check's work to the size of its text with
+/// no clock.
+#[derive(Debug, Clone, Copy)]
+enum Work {
+    /// A reading, read by rules 3 to 6.
+    Reading,
+    /// A path rule 4 resolves.
+    Path,
+    /// A source, the reading or a token of it, rule 5 reads.
+    Source,
+    /// A form rule 5's walk reads.
+    Walk,
+    /// A word read as a string of its own.
+    Word,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes read by each [`Work`] on this thread.
+    static WORK: std::cell::Cell<[usize; 5]> = const { std::cell::Cell::new([0; 5]) };
+}
+
+/// Counts `bytes` read by `step`, in test builds; nothing otherwise.
+#[inline]
+fn count(step: Work, bytes: usize) {
+    #[cfg(test)]
+    WORK.with(|work| {
+        let mut counts = work.get();
+        counts[step as usize] += bytes;
+        work.set(counts);
+    });
+    #[cfg(not(test))]
+    let _ = (step, bytes);
 }
 
 /// Whether the strings and keys of `args`, at any depth, hold more than
@@ -2729,5 +2773,98 @@ mod tests {
             ],
             &["%6\t3allgate.txt", "notes/%2\t0ok.txt"],
         );
+    }
+
+    /// The bytes each [`Work`] read on this thread since the last call.
+    fn work() -> [usize; 5] {
+        WORK.with(|work| work.replace([0; 5]))
+    }
+
+    /// `len` bytes of ASCII text of one of `gate_check`'s three large shapes
+    /// (`crates/callgate/benches/gate_check.rs`), made as it makes them: a
+    /// long word of letters and digits, short words of 1 to 8 letters, or
+    /// runs of 1 to 4 letters after one of rule 5's separators, `/` or `\`.
+    fn large_shape(shape: &str, len: usize) -> String {
+        const SEPARATORS: &[u8] = b"/,;=|:?#\"'`{}[]()<>\\";
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % below as u64).expect("a small number")
+        };
+        let letter = |n: usize| char::from(b"abcdefghijklmnopqrstuvwxyz"[n]);
+        let mut text = String::with_capacity(len + 8);
+        while text.len() < len {
+            match shape {
+                "long word" => {
+                    text.push(char::from(
+                        b"abcdefghijklmnopqrstuvwxyz0123456789"[next(36)],
+                    ));
+                }
+                "short words" => {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    for _ in 0..=next(8) {
+                        text.push(letter(next(26)));
+                    }
+                }
+                _ => {
+                    text.push(char::from(SEPARATORS[next(SEPARATORS.len())]));
+                    for _ in 0..=next(4) {
+                        text.push(letter(next(26)));
+                    }
+                }
+            }
+        }
+        text.truncate(len);
+        text
+    }
+
+    /// #814, criterion 4: on `gate_check`'s three large shapes, at 1 MiB, the
+    /// check reads at most three bytes for each byte of the text, counted by what
+    /// each step reads (its readings, the paths rule 4 resolves, the sources
+    /// and forms rule 5 reads, the words read alone), with no clock. The
+    /// paths are a project's as `serve` sets them, with the working
+    /// directory's canonical form a second working directory. Before #814,
+    /// once the text held `proc` or `dev` anywhere, rule 4 resolved the text
+    /// and every token of it from each working directory, and each of the
+    /// short words was read again as a string of its own.
+    #[test]
+    fn gat_002_814_the_check_reads_at_most_three_bytes_for_each_byte_of_the_large_shapes() {
+        let state = "/home/u/.local/share/callgate";
+        let paths = ProtectedPaths::new(
+            [
+                "/home/u/work/acme/callgate.toml".to_owned(),
+                "/home/u/work/acme/callgate.lock".to_owned(),
+                format!("{state}/journal.db"),
+                format!("{state}/journal.db-wal"),
+                format!("{state}/journal.db-shm"),
+                format!("{state}/journal.db-journal"),
+                format!("{state}/keychain-names"),
+                format!("{state}/init-undo.json"),
+            ],
+            [state.to_owned()],
+            "/home/u/work/acme".to_owned(),
+            Some("/home/u".to_owned()),
+        )
+        .working_in(["/srv/acme".to_owned()]);
+        let mut over = Vec::new();
+        for shape in ["long word", "short words", "separators"] {
+            let text = large_shape(shape, 1 << 20);
+            work();
+            assert!(!paths.names(&text), "the {shape} shape names nothing");
+            let [readings, path, source, walk, word] = work();
+            let read = readings + path + source + walk + word;
+            if read > 3 * text.len() {
+                over.push(format!(
+                    "{shape}, {} bytes: {read} bytes read (readings {readings}, rule 4's \
+                     paths {path}, rule 5's sources {source} and walk {walk}, words {word})",
+                    text.len()
+                ));
+            }
+        }
+        assert!(over.is_empty(), "{}", over.join("\n"));
     }
 }
