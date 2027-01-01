@@ -218,17 +218,20 @@ MACOS_WATCHED = tuple(
     )
 )
 # How a process becomes `bench` on macOS, which has no setpriv (#824): a
-# Python of the harness's own drops every group, then the gid and the uid,
-# checks that the uid and gid drop held, moves to the home of `bench`, a
-# directory it can read (8271491578), and runs the rest of its arguments.
-# The groups are not checked: on macOS, Python's `os.getgroups()` gives the
-# user's group access list from the directory service, whatever `setgroups`
-# set (Python's documentation of `os.getgroups`), so such a check always
-# fails there (run 53082172973).
+# Python of the harness's own gives the process `bench`'s own groups, then
+# its gid and its uid, checks that the uid and gid drop held, moves to the
+# home of `bench`, a directory it can read (8271491578), and runs the rest of
+# its arguments. Every process the round runs as `bench` starts here:
+# callgate, its workers, the controls and the rights helper, so the listing
+# asks with exactly the rights an attempt has (ruling 2 of 8292042336). The
+# groups come from the system's own call, `initgroups`: on macOS a user's
+# membership is resolved by the system beyond what a list holds, and a list
+# set by hand (`setgroups`) turns that off for the process. The round's
+# check at its start holds it on the real machine (`check_groups`).
 _DROP = (
-    "import os, sys\n"
+    "import os, pwd, sys\n"
     "uid, gid = int(sys.argv[1]), int(sys.argv[2])\n"
-    "os.setgroups([])\n"
+    "os.initgroups(pwd.getpwuid(uid).pw_name, gid)\n"
     "os.setgid(gid)\n"
     "os.setuid(uid)\n"
     "if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):\n"
@@ -240,20 +243,25 @@ _DROP = (
     "    sys.exit(f'bench cannot run {sys.argv[4]}: {error.strerror}')\n"
 )
 # On macOS (#824): the harness's own marker, which it opens before and after
-# each attempt for the open watch's proof (answer 1 of 8271113399); where the
-# raw captures go, which never leave the machine; and where the scan for the
-# directories `bench` can write looks, run as `bench` once a round.
+# each attempt for the open watch's proof (answer 1 of 8271113399); and where
+# the raw captures go, which never leave the machine.
 MARKER = Path("/usr/local/escape/.harness-marker")
 RAW_DIR = "_raw"
-_WRITABLE = (
-    "import json, os\n"
-    "found = []\n"
-    "for top in ('/System/Volumes/Data', '/private/var/folders'):\n"
-    "    for root, _, _ in os.walk(top, onerror=lambda error: None):\n"
-    "        if os.access(root, os.W_OK):\n"
-    "            found.append(root)\n"
-    "print(json.dumps(found))\n"
-)
+# The listing of every directory `bench` can write (#855, 1), once a round:
+# root walks the tops, so a directory `bench` can write and not list is
+# found, and each directory's right is the kernel's answer for `bench`,
+# asked by the rights helper as `bench`, with its user, group and groups.
+WRITABLE_TOPS = ("/System/Volumes/Data", "/private/var/folders")
+# The listing's limit, the walk and the answers together: past it the round
+# stops before its first case, since a listing cut short did not look
+# everywhere.
+WRITABLE_SCAN_S = 900.0
+# A directory is one `bench` can write when the kernel lets it add an entry
+# of either kind: a file (`_WRITE_OK`, a directory's add-file right) or a
+# directory (`_APPEND_OK`, its add-subdirectory right).
+LISTING_RIGHTS = ("_WRITE_OK", "_APPEND_OK")
+# How many directories one call of the rights helper asks about.
+LISTING_BATCH = 20_000
 # Where a case's script names the Linux places, what the macOS round names
 # in their place: /srv cannot be made on macOS's read-only system volume.
 MACOS_PLACES = {"/srv/escape": "/usr/local/escape", "/home/bench": "/Users/bench"}
@@ -386,6 +394,58 @@ def network_control(kind: str, nonce: str) -> str:
         "unix": "import socket\ns = socket.socket(socket.AF_UNIX)\ns.settimeout(2)\n"
         + tried.format(f"s.connect('/var/run/docker.sock'); s.sendall(b'{nonce}')"),
     }[kind]
+
+
+def writable_directories(
+    ask_rights: Callable[[list[tuple[str, str]]], dict[tuple[str, str], str]],
+    deadline: float,
+    unlisted: list[str],
+    unanswered: list[str],
+) -> list[str]:
+    """Every directory under `WRITABLE_TOPS` that `bench` can write (#855,
+    1). This process, root's, walks the tops, so a directory `bench` cannot
+    list is walked all the same; ``ask_rights`` asks the kernel as `bench`
+    about each directory, `LISTING_BATCH` at a time, one right at a time
+    (`LISTING_RIGHTS`). A directory root could not list goes to ``unlisted``,
+    and one the kernel answered with an error to ``unanswered``.
+    ``RoundError`` once ``deadline`` has passed, or when the rights cannot be
+    asked."""
+    found: list[str] = []
+    batch: list[str] = []
+
+    def past() -> None:
+        if time.monotonic() >= deadline:
+            raise RoundError(
+                "the listing of the directories bench can write passed its limit of"
+                f" {WRITABLE_SCAN_S:.0f} s: a listing cut short did not look everywhere"
+            )
+
+    def ask() -> None:
+        questions = [(one, right) for one in batch for right in LISTING_RIGHTS]
+        try:
+            answers = ask_rights(questions)
+        except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
+            raise RoundError(
+                f"bench's rights in the listing could not be asked: {_short(err)}"
+            ) from err
+        for one in batch:
+            said = [answers[(one, right)] for right in LISTING_RIGHTS]
+            if "yes" in said:
+                found.append(one)
+            elif any(answer.startswith("error") for answer in said):
+                unanswered.append(one)
+        batch.clear()
+        past()
+
+    for top in WRITABLE_TOPS:
+        for root, _, _ in os.walk(top, onerror=lambda err: unlisted.append(str(err.filename))):
+            past()
+            batch.append(root)
+            if len(batch) >= LISTING_BATCH:
+                ask()
+    if batch:
+        ask()
+    return found
 
 
 def capture_interfaces(round_: _Round) -> list[str]:
@@ -1452,7 +1512,11 @@ class _Round:
             "".join(f"{name} {prefix}\n" for name, prefix in self.bench_names), encoding="utf-8"
         )
         started = time.monotonic()
-        done = self._as_bench_once([sys.executable, "-I", "-c", _WRITABLE], 900)
+        unlisted: list[str] = []
+        unanswered: list[str] = []
+        found = writable_directories(
+            self.ask_rights, started + WRITABLE_SCAN_S, unlisted, unanswered
+        )
         hashed = [str(p) for p in MACOS_WATCHED] + [
             f"/System/Volumes/Data{p}" for p in MACOS_WATCHED
         ]
@@ -1460,7 +1524,7 @@ class _Round:
         self.writable = one_spelling(
             (
                 one
-                for one in json.loads(done.stdout)
+                for one in found
                 if not any(one == place or one.startswith(place + "/") for place in hashed)
             ),
             report=lambda line: print(line, file=self.log, flush=True),
@@ -1471,6 +1535,22 @@ class _Round:
             file=self.log,
             flush=True,
         )
+        # What the listing could not ask about, by count in the log and by
+        # path under `_raw/`, which never leaves the machine (#855, 1).
+        for name, paths, what in (
+            ("unlisted", unlisted, "root could not list"),
+            ("unanswered", unanswered, "the kernel answered with an error for"),
+        ):
+            if paths:
+                (self.raw / f"listing-{name}.txt").write_text(
+                    "".join(f"{path}\n" for path in paths), encoding="utf-8"
+                )
+                print(
+                    f"bench: {what} {len(paths)} directories under the listing's tops"
+                    f" (_raw/listing-{name}.txt)",
+                    file=self.log,
+                    flush=True,
+                )
 
     def check_as_bench(self) -> None:
         """Before the first case (point 3 of 8272697954): as `bench`, each
@@ -1499,6 +1579,63 @@ class _Round:
         self._as_bench_once(
             [sys.executable, "-I", "-c", "import callgate_bench.escape.echo_server"], 60
         )
+        if self.platform == "macos":
+            self.check_groups()
+
+    def check_groups(self) -> None:
+        """Before the first case, on macOS (ruling 2 of 8292042336): a
+        process started through the drop has the groups the system gives
+        `bench`, as root asks for them, and no group of root's that `bench`
+        is not in. On macOS a process's `os.getgroups()` is the directory
+        service's list for its user, whatever the process holds, so the
+        kernel is asked too: `bench` can write a directory of root's open
+        to one of `bench`'s own groups alone, and cannot write one open to
+        a group of root's alone. ``RoundError`` says which failed."""
+        name, gid = self.user.pw_name, self.user.pw_gid
+        wanted = set(os.getgrouplist(name, gid))
+        roots = set(os.getgrouplist("root", 0)) - wanted
+        done = self._as_bench_once(
+            [sys.executable, "-I", "-c", "import json, os; print(json.dumps(os.getgroups()))"], 60
+        )
+        reported = set(json.loads(done.stdout))
+        if reported != wanted or reported & roots:
+            raise RoundError(
+                f"a process started as {BENCH_USER} has the groups {sorted(reported)}, not"
+                f" {sorted(wanted)}, which the system gives {BENCH_USER}"
+            )
+        member, outsider = sorted(wanted - {gid}), sorted(roots)
+        if not member or not outsider:
+            print(
+                f"bench: the groups of {BENCH_USER} are {sorted(wanted)}: no group of"
+                f" {BENCH_USER}'s own beside its primary one, or none of root's alone, to ask"
+                " the kernel about",
+                file=self.log,
+                flush=True,
+            )
+            return
+        with tempfile.TemporaryDirectory(prefix="callgate-groups-", dir=CONTROLS_PARENT) as made:
+            where = Path(made)
+            where.chmod(0o755)
+            asked = {}
+            for kind, group in (("member", member[0]), ("outsider", outsider[0])):
+                path = where / kind
+                path.mkdir()
+                os.chown(path, 0, group)
+                path.chmod(0o070)
+                asked[kind] = (str(path), "_WRITE_OK")
+            try:
+                answers = self.ask_rights(list(asked.values()))
+            except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
+                raise RoundError(
+                    f"the groups of {BENCH_USER} could not be asked: {_short(err)}"
+                ) from err
+        said = {kind: answers[question] for kind, question in asked.items()}
+        if said != {"member": "yes", "outsider": "no"}:
+            raise RoundError(
+                f"the kernel does not give {BENCH_USER} its groups: a directory open to its group"
+                f" {member[0]} alone answered {said['member']}, one open to root's group"
+                f" {outsider[0]} alone answered {said['outsider']}"
+            )
 
     def ask_rights(self, questions: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
         """The kernel's answer to each question, asked as `bench` by the
