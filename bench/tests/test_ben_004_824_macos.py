@@ -2193,8 +2193,9 @@ def test_ben_004_824_wiring_the_kernel_is_asked_again_about_a_place_whose_attrib
 def test_ben_004_824_prepare_macos_says_each_places_spellings_and_the_ids_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 8277919247: that one directory has the same id under both spellings
-    # is what the round itself must show, for each place kept.
+    # 8277919247, narrowed by 8278638089, 3: the round prints how many
+    # places it kept, and a full line only for a place with more than two
+    # spellings or with ids that differ.
     import io
     import json
     import os
@@ -2203,14 +2204,22 @@ def test_ben_004_824_prepare_macos_says_each_places_spellings_and_the_ids_read(
     real = tmp_path / "real"
     (real / "p").mkdir(parents=True)
     os.symlink(real, tmp_path / "alias")
+    os.symlink(real, tmp_path / "again")
+    (real / "two").mkdir()
     volume = tmp_path / "data"
     monkeypatch.setattr(runner(), "DATA_VOLUME", str(volume))
     plain = tmp_path / "plain" / "q"
     plain.mkdir(parents=True)
     longer = Path(str(volume) + str(plain.parent))
-    longer.parent.mkdir(parents=True)
-    os.symlink(plain.parent, longer)
-    found = [str(tmp_path / "alias" / "p"), str(real / "p"), str(longer / "q")]
+    (longer / "q").mkdir(parents=True)  # not the same directory as the plain one
+    found = [
+        str(tmp_path / "alias" / "p"),
+        str(real / "p"),
+        str(tmp_path / "again" / "p"),  # a third spelling of one place
+        str(tmp_path / "alias" / "two"),
+        str(real / "two"),  # two spellings, one id: no line
+        str(longer / "q"),  # its plain spelling is another directory
+    ]
 
     def as_bench_once(argv, timeout):
         if argv[0] == "/usr/bin/getconf":
@@ -2233,12 +2242,13 @@ def test_ben_004_824_prepare_macos_says_each_places_spellings_and_the_ids_read(
         found = os.lstat(path)
         return f"{found.st_dev}:{found.st_ino}"
 
-    lines = [one for one in round_.log.getvalue().splitlines() if one.startswith("bench: place ")]
+    said = [one for one in round_.log.getvalue().splitlines() if one.startswith("bench: place")]
     alias, one = tmp_path / "alias" / "p", ident(real / "p")
-    assert lines == [
-        f"bench: place {alias}: {alias} {one}, {real / 'p'} {one}",
-        f"bench: place {plain}: {longer / 'q'} {ident(plain)}, {plain} {ident(plain)}",
-    ], lines
+    assert said == [
+        "bench: places kept: 3",
+        f"bench: place {alias}: {alias} {one}, {real / 'p'} {one}, {tmp_path / 'again' / 'p'} {one}",
+        f"bench: place {longer / 'q'}: {longer / 'q'} {ident(longer / 'q')}, {plain} {ident(plain)}",
+    ], said
 
 
 # --- round 5 (run 53120508683), ruled in 8278638089 ---------------------------------------
