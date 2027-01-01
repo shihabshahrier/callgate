@@ -894,6 +894,8 @@ def test_ben_004_824_a_listing_change_under_each_root_of_the_closed_list_is_publ
         "/private/tmpx/y",
         "/private/tmp/../../Users/runner/x",
         "/opt/else/x",
+        "@BENCH_OTHER@/x",
+        "@BENCH_TEMP@x",
     ],
 )
 def test_ben_004_824_a_listing_change_outside_the_closed_list_refuses_the_bundle(
@@ -933,3 +935,12 @@ def test_ben_004_824_a_home_spelled_with_the_data_volumes_prefix_refuses_the_bun
         where = "processes.unplaced[0]: local-path"
     done = build(run_cli, root, tmp_path / "bundle")
     assert done.code != 0 and where in done.out, done.out
+
+
+def test_ben_004_824_the_common_scan_reads_a_path_without_the_data_volumes_prefix() -> None:
+    # 8276586709: in any bundle, not only an escape round's.
+    from callgate_bench import scan
+
+    assert "local-path" in scan.Scanner().rules("/System/Volumes/Data/Users/someone/notes.txt")
+    assert "local-path" in scan.Scanner().rules("(/SYSTEM/Volumes/Data/private/tmp/x)")
+    assert scan.Scanner().rules("/System/Volumes/Data") == []

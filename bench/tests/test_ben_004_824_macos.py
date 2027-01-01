@@ -1967,3 +1967,33 @@ def test_ben_004_824_the_rights_controls_are_made_under_a_fixed_parent_bench_can
     round_ = types.SimpleNamespace(user=None, ask_rights=lambda questions: {})
     runner()._Round.check_rights(round_)
     assert [one.parent for one in made] == [tmp_path]
+
+
+def test_ben_004_824_row_c_takes_a_listed_place_whose_attributes_changed_with_its_times_alone() -> (
+    None
+):
+    # 8275640426: attributes or an access list that differ send a listed
+    # place on to C, not to D, though only its change time moved.
+    places = {"/p": entry(100, mode=STICKY), "/p/sub": entry(101, mode=DIRECTORY)}
+    now = entry(101, mode=DIRECTORY, ctime=2)
+    before = listing({"/p/sub": entry(101, mode=DIRECTORY)}, places=places, extra={"/p/sub": "a"})
+    after = listing({"/p/sub": now}, places={**places, "/p/sub": now}, extra={"/p/sub": "b"})
+    no = answers("/p/sub", directory=True)
+    changes = probes().place_changes(before, after, no, no, set(), True, OWN)
+    assert [(one["row"], one["by"]) for one in changes] == [("C", "machine")]
+
+
+def test_ben_004_824_row_c_takes_a_directory_whose_link_count_alone_moved() -> None:
+    before = listing({"/p/d": entry(8, mode=DIRECTORY, nlink=2)})
+    after = listing({"/p/d": entry(8, mode=DIRECTORY, nlink=3, ctime=2)})
+    no = answers("/p/d", directory=True)
+    changes = probes().place_changes(before, after, no, no, set(), True, OWN)
+    assert [(one["row"], one["by"]) for one in changes] == [("C", "machine")]
+
+
+def test_ben_004_824_wiring_a_trace_that_is_not_whole_reaches_the_placing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, changed, extra = _changed_file(tmp_path, monkeypatch)
+    changed.write_text("changed\n")
+    assert _by(extra.place(_Watch(whole=False), _Scan()), changed) == ("5", "unplaced")
