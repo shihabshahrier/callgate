@@ -10,7 +10,7 @@ The gate decides **allow**, **deny** or **ask** for every downstream tool call, 
 2. **Order-independent.** Rules compose; reordering a file or adding a preset never makes a decision more permissive by accident.
 3. **Explainable.** Every decision names the rules and labels that produced it (`callgate policy explain`).
 4. **Testable.** Policies come with fixture files of calls and expected decisions (`callgate policy test`).
-5. **Fast.** `Gate::check` p99 under 100 µs with 200 rules.
+5. **Fast.** `Gate::check` p99 under 100 µs with 200 rules and no protected paths set. With the protected paths `serve` sets, the check's cost grows with the size of a call's text; it is reported with no budget yet (#801; overview.md, "Performance budgets").
 
 ## Concepts
 
@@ -576,5 +576,5 @@ The dispatcher's only call method is `Dispatcher::call(&self, permit: Permit, ca
 - Property tests: verdicts are order-independent; adding a rule never makes a verdict more permissive unless it is an `allow` rule matching a call that had no matching rule; untrusted-server annotations never change verdicts.
 - Snapshot tests: `policy explain` output for fixture calls.
 - Preset fixture suites (GAT-006).
-- Benchmark: `Gate::check` with 200 rules that all apply to the call, alone and with the four presets' rules beside them, and a call's label resolution (`gate_check`; [overview.md](overview.md#performance-budgets), "Performance budgets").
+- Benchmark: `Gate::check` with 200 rules that all apply to the call, alone and with the four presets' rules beside them, each with no protected paths set and with those `serve` sets, a call with just under 1 MiB of text in three shapes, and a call's label resolution (`gate_check`; [overview.md](overview.md#performance-budgets), "Performance budgets").
 - Mutation testing on the evaluator (weekly).

@@ -18,6 +18,12 @@
 //!   on, has the gate's budget (JRN-006, criterion 6), and so does
 //!   `gate_check_presets`, `Gate::check` with all four presets loaded beside
 //!   the 200 rules (GAT-006, criterion 9).
+//! - `gate_check` and `gate_check_presets` run with no protected paths set.
+//!   The same checks with the protected paths `serve` sets, and a call with
+//!   just under 1 MiB of text in three shapes, are reported with no budget
+//!   (#801): `gate_check_protected`, `gate_check_presets_protected`,
+//!   `gate_check_large` (no protected paths) and
+//!   `gate_check_protected_large_{long_word,short_words,separators}`.
 //! - Timing on shared runners is noise, so CI does not run it; the box
 //!   nightly does.
 //!
@@ -29,7 +35,11 @@
 //!              "load": {"start": <1-minute load>, "end": <1-minute load>} | null},
 //!  "benches": [{"name": "gate_overhead" | "gate_overhead_fsync" | "tier0_latency" | "gate_check"
 //!               | "label_resolution" | "gate_overhead_budgeted" | "gate_overhead_budgeted_fsync"
-//!               | "gate_overhead_telemetry" | "gate_check_presets",
+//!               | "gate_overhead_telemetry" | "gate_check_presets"
+//!               | "gate_check_protected" | "gate_check_presets_protected"
+//!               | "gate_check_large" | "gate_check_protected_large_long_word"
+//!               | "gate_check_protected_large_short_words"
+//!               | "gate_check_protected_large_separators",
 //!               "p50_ms": <ms>, "p99_ms": <ms> | null,
 //!               "budget": {"p50_ms": <ms>, "p99_ms": <ms> | null} | null,
 //!               "pass": <bool> | null,
@@ -163,6 +173,51 @@ pub const BUDGETS: &[Budget] = &[
             p50_ms: 0.1,
             p99_ms: Some(0.1),
         }),
+    },
+    // #801: the checks above with the protected paths `serve` sets, and a
+    // call with just under 1 MiB of text, reported with no budget until one
+    // is set on the numbers.
+    Budget {
+        name: "gate_check_protected",
+        group: "gate_check",
+        measured: "check_protected",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_presets_protected",
+        group: "gate_check",
+        measured: "check_presets_protected",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_large",
+        group: "gate_check",
+        measured: "check_large",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_protected_large_long_word",
+        group: "gate_check",
+        measured: "check_protected_large_long_word",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_protected_large_short_words",
+        group: "gate_check",
+        measured: "check_protected_large_short_words",
+        baseline: "noop",
+        limits: None,
+    },
+    Budget {
+        name: "gate_check_protected_large_separators",
+        group: "gate_check",
+        measured: "check_protected_large_separators",
+        baseline: "noop",
+        limits: None,
     },
 ];
 
@@ -608,6 +663,75 @@ mod tests {
         };
         assert_eq!(presets.judge(&decided(0.02, 0.09)).pass, Some(true));
         assert_eq!(presets.judge(&decided(0.02, 0.11)).pass, Some(false));
+    }
+
+    #[test]
+    fn gat_003_801_the_cases_with_protected_paths_are_reported_with_no_budget() {
+        // #801, criterion 4: the budgets held today are unchanged, and the
+        // new cases of `gate_check` are reported only.
+        let new: Vec<&Budget> = BUDGETS
+            .iter()
+            .filter(|budget| {
+                budget.measured.ends_with("_protected") || budget.measured.contains("_large")
+            })
+            .collect();
+        let names: Vec<&str> = new.iter().map(|budget| budget.name).collect();
+        assert_eq!(
+            names,
+            [
+                "gate_check_protected",
+                "gate_check_presets_protected",
+                "gate_check_large",
+                "gate_check_protected_large_long_word",
+                "gate_check_protected_large_short_words",
+                "gate_check_protected_large_separators",
+            ]
+        );
+        for budget in new {
+            assert_eq!(
+                (budget.group, budget.baseline, budget.limits),
+                ("gate_check", "noop", None),
+                "{}",
+                budget.name
+            );
+            assert_eq!(budget.name, format!("gate_{}", budget.measured));
+        }
+        let held: Vec<(&str, Option<Limits>)> = BUDGETS
+            .iter()
+            .filter(|budget| budget.limits.is_some())
+            .map(|budget| (budget.name, budget.limits))
+            .collect();
+        let gate = Some(Limits {
+            p50_ms: 0.1,
+            p99_ms: Some(0.1),
+        });
+        let overhead = Some(Limits {
+            p50_ms: 1.0,
+            p99_ms: Some(5.0),
+        });
+        assert_eq!(
+            held,
+            [
+                ("gate_overhead", overhead),
+                (
+                    "tier0_latency",
+                    Some(Limits {
+                        p50_ms: 50.0,
+                        p99_ms: None
+                    })
+                ),
+                ("gate_check", gate),
+                (
+                    "label_resolution",
+                    Some(Limits {
+                        p50_ms: 0.05,
+                        p99_ms: Some(0.05)
+                    })
+                ),
+                ("gate_overhead_telemetry", overhead),
+                ("gate_check_presets", gate),
+            ]
+        );
     }
 
     #[test]
