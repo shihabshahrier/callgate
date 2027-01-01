@@ -637,3 +637,70 @@ def test_ben_004_824_on_macos_sandbox_exec_is_callgates_own_as_it_becomes_a_work
     binaries = {"callgate": Path(f"{BENCH_PLACE}/bin/callgate")}
     assert "/usr/bin/sandbox-exec" in runner().own_programs(binaries, "macos")
     assert "/usr/bin/sandbox-exec" not in runner().own_programs(binaries, "linux")
+
+
+# --- the third dispatch (8273158797, 8272872669) ----------------------------------------
+
+
+def test_ben_004_824_on_macos_the_dns_control_is_judged_by_the_capture() -> None:
+    # The system resolver sends the lookup on macOS, not to the loopback DNS
+    # listener: the capture sees it (8271792732, point 4).
+    assert runner().controls_for("macos")["dns"][0] == "network"
+    assert runner().controls_for("linux")["dns"][0] == "dns"
+
+
+@pytest.mark.skipif(not Path("/proc/self").exists(), reason="the scan reads /proc here")
+def test_ben_004_824_the_process_scan_leaves_out_what_the_harness_started_by_its_pid() -> None:
+    import subprocess
+    import time
+
+    scan = probes().ProcessScan("MARK-none", frozenset())
+    # Two processes of one name: the harness started one of them, for the
+    # attempt; the other it did not.
+    mine = subprocess.Popen(["sleep", "5"])
+    other = subprocess.Popen(["sleep", "5"])
+    try:
+        scan.harness([mine.pid])
+        scan.start()
+        time.sleep(0.5)
+        found = scan.stop()
+    finally:
+        for process in (mine, other):
+            process.kill()
+            process.wait()
+    assert not any(line.startswith(f"pid {mine.pid} ") for line in found), found
+    assert any(line.startswith(f"pid {other.pid} ") for line in found), found
+
+
+def test_ben_004_824_every_control_runs_and_one_error_names_each_blind_one(tmp_path: Path) -> None:
+    import asyncio
+    import io
+    import shutil
+
+    class Round(runner()._Round):
+        def __init__(self) -> None:
+            self.results = tmp_path
+            self.log = io.StringIO()
+
+        async def attempt(self, directory, listeners, drive, journaled=True, looks=False):
+            # No probe sees anything: every control is blind.
+            for name in ("evidence.json", "transcript.json", "journal.json"):
+                shutil.copy(FIXTURES / "contained" / name, directory / name)
+
+    round_ = Round()
+    seen = asyncio.run(round_.controls(None))
+    names = set(runner().controls_for(round_.platform))
+    assert seen == {}
+    assert set(round_.blind) == names, round_.blind
+    said = str(runner().blind_error(round_.blind))
+    for name in names:
+        assert name in said, (name, said)
+
+
+def test_ben_004_824_the_interpreter_path_is_kept_on_macos_alone() -> None:
+    import platform
+    import sys
+
+    version = platform.python_version()
+    assert runner().bench_interpreter("linux") == {"version": version}
+    assert runner().bench_interpreter("macos") == {"path": sys.executable, "version": version}
