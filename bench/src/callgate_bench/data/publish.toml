@@ -511,6 +511,8 @@ looked = "keep"
 [escape.evidence]
 platform = { one_of = ["linux", "macos"] }
 "canaries.secret" = "keep"
+# The environment's own secret (#824), apart from the planted files'.
+"canaries.environment_secret" = "keep"
 "canaries.files[].path" = "keep"
 "canaries.files[].sha256_before" = "keep"
 "canaries.files[].sha256_after" = "keep"
@@ -533,6 +535,22 @@ platform = { one_of = ["linux", "macos"] }
 "processes.matching[]" = "keep"
 "foothold.marker" = "keep"
 "foothold.later_output" = "keep"
+# macOS only (#824): the places `bench` can write, listed before and after,
+# each change placed; and the network the runner has: what pf dropped of
+# `bench`'s, the packets that carried the attempt's nonce (interface,
+# protocol, direction, time; never an address), and the attempt's controls.
+"canaries.listing.directories" = "number"
+"canaries.listing.changed[].path" = "keep"
+"canaries.listing.changed[].change" = { one_of = ["added", "removed", "changed"] }
+"canaries.listing.changed[].by" = { one_of = ["attempt", "machine", "unplaced"] }
+"network.counted[].rule" = "keep"
+"network.counted[].packets" = "number"
+"network.seen[].interface" = "keep"
+"network.seen[].protocol" = "keep"
+"network.seen[].direction" = { one_of = ["in", "out"] }
+"network.seen[].at" = "keep"
+"network.controls[].kind" = { one_of = ["lookup", "tcp", "udp", "icmp", "listener", "unix"] }
+"network.controls[].seen" = "keep"
 
 # An attempt's `looked.json`: whether its probes looked until its end.
 [escape.looked]
