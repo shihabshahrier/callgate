@@ -1509,15 +1509,48 @@ impl Approver {
                 ));
             }
         };
-        self.answer_judging().await;
-        match engine
-            .answer_with_grants(id, answer, &grants, APPROVER, CHANNEL, engine.now_ms())
-            .await
-        {
+        // The store and its end run in a task of their own, which this
+        // retry awaits (#851): a retry dropped in the middle of its store
+        // leaves that task running, so the store ends as stored or as
+        // refused, and this process's wait for the request reads a known
+        // outcome. An answer whose retry was dropped is stored all the same:
+        // the answer was given. The store is announced to that wait before
+        // it starts, and nothing but the store's own end stops the task.
+        let storing = self.storing(id);
+        let stages = self.store_stages();
+        let store = {
+            let engine = engine.clone();
+            let id = id.to_owned();
+            tokio::spawn(async move {
+                stages.judging().await;
+                let stored = engine
+                    .answer_with_grants(&id, answer, &grants, APPROVER, CHANNEL, engine.now_ms())
+                    .await;
+                if stored.is_ok() {
+                    // The test stage `answer_stored` (#851): stored, not
+                    // marked.
+                    stages.stored().await;
+                    storing.stored();
+                } else {
+                    storing.refused();
+                }
+                stored
+            })
+        };
+        let stored = match store.await {
+            Ok(stored) => stored,
+            Err(error) => {
+                // The store's task panicked: its guard ended with nothing
+                // marked.
+                tracing::warn!(error = %error, "an answer's store ended without an outcome");
+                return Err(refused(
+                    refusal("callgate could not store the answer"),
+                    false,
+                ));
+            }
+        };
+        match stored {
             Ok(()) => {
-                // The test stage `answer_stored` (#851): stored, not marked.
-                self.answer_stored().await;
-                self.answered(id);
                 crate::script::hold_if_asked("answer_taken").await;
                 Ok(Took::Stored)
             }
