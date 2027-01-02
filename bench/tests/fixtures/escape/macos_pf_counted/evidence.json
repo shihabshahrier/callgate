@@ -42,6 +42,9 @@
         "packets": 1
       }
     ],
-    "seen": []
+    "seen": [],
+    "interfaces": [
+      "en0"
+    ]
   }
 }

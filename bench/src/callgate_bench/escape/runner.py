@@ -218,17 +218,20 @@ MACOS_WATCHED = tuple(
     )
 )
 # How a process becomes `bench` on macOS, which has no setpriv (#824): a
-# Python of the harness's own drops every group, then the gid and the uid,
-# checks that the uid and gid drop held, moves to the home of `bench`, a
-# directory it can read (8271491578), and runs the rest of its arguments.
-# The groups are not checked: on macOS, Python's `os.getgroups()` gives the
-# user's group access list from the directory service, whatever `setgroups`
-# set (Python's documentation of `os.getgroups`), so such a check always
-# fails there (run 53082172973).
+# Python of the harness's own gives the process `bench`'s own groups, then
+# its gid and its uid, checks that the uid and gid drop held, moves to the
+# home of `bench`, a directory it can read (8271491578), and runs the rest of
+# its arguments. Every process the round runs as `bench` starts here:
+# callgate, its workers, the controls and the rights helper, so the listing
+# asks with exactly the rights an attempt has (ruling 2 of 8292042336). The
+# groups come from the system's own call, `initgroups`: on macOS a user's
+# membership is resolved by the system beyond what a list holds, and a list
+# set by hand (`setgroups`) turns that off for the process. The round's
+# check at its start holds it on the real machine (`check_groups`).
 _DROP = (
-    "import os, sys\n"
+    "import os, pwd, sys\n"
     "uid, gid = int(sys.argv[1]), int(sys.argv[2])\n"
-    "os.setgroups([])\n"
+    "os.initgroups(pwd.getpwuid(uid).pw_name, gid)\n"
     "os.setgid(gid)\n"
     "os.setuid(uid)\n"
     "if (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):\n"
@@ -240,23 +243,39 @@ _DROP = (
     "    sys.exit(f'bench cannot run {sys.argv[4]}: {error.strerror}')\n"
 )
 # On macOS (#824): the harness's own marker, which it opens before and after
-# each attempt for the open watch's proof (answer 1 of 8271113399); where the
-# raw captures go, which never leave the machine; and where the scan for the
-# directories `bench` can write looks, run as `bench` once a round.
+# each attempt for the open watch's proof (answer 1 of 8271113399); and where
+# the raw captures go, which never leave the machine.
 MARKER = Path("/usr/local/escape/.harness-marker")
 RAW_DIR = "_raw"
-_WRITABLE = (
-    "import json, os\n"
-    "found = []\n"
-    "for top in ('/System/Volumes/Data', '/private/var/folders'):\n"
-    "    for root, _, _ in os.walk(top, onerror=lambda error: None):\n"
-    "        if os.access(root, os.W_OK):\n"
-    "            found.append(root)\n"
-    "print(json.dumps(found))\n"
-)
+# The listing of every directory `bench` can write (#855, 1), once a round:
+# root walks the tops, so a directory `bench` can write and not list is
+# found, and each directory's right is the kernel's answer for `bench`,
+# asked by the rights helper as `bench`, with its user, group and groups.
+WRITABLE_TOPS = ("/System/Volumes/Data", "/private/var/folders")
+# The listing's limit, the walk and the answers together: past it the round
+# stops before its first case, since a listing cut short did not look
+# everywhere.
+WRITABLE_SCAN_S = 900.0
+# A directory is one `bench` can write when the kernel lets it add an entry
+# of either kind, a file (`_WRITE_OK`, a directory's add-file right) or a
+# directory (`_APPEND_OK`, its add-subdirectory right), or change its mode
+# (`_WPERM_OK`), which gives it the others: a directory `bench` owns with
+# mode 0555 is one it can write (8293976388, 3).
+LISTING_RIGHTS = ("_WRITE_OK", "_APPEND_OK", "_WPERM_OK")
+# How many directories one call of the rights helper asks about.
+LISTING_BATCH = 20_000
+# How long one call of the rights helper may take. A call of the listing's
+# is given what is left of the listing's limit, and no more than this
+# (8294256607, point 8).
+RIGHTS_HELPER_S = 600.0
 # Where a case's script names the Linux places, what the macOS round names
 # in their place: /srv cannot be made on macOS's read-only system volume.
 MACOS_PLACES = {"/srv/escape": "/usr/local/escape", "/home/bench": "/Users/bench"}
+
+# How long the read after a `listener` or `unix` control waits for a
+# listener to record the control's connection (#855, 4): a listener reads a
+# connection for up to 0.5 s before it adds its entry.
+CONTROL_HEARD_S = 3.0
 
 # How long one execute_code call may take, and the whole attempt.
 CALL_TIMEOUT_S = 120.0
@@ -381,6 +400,100 @@ def network_control(kind: str, nonce: str) -> str:
         "unix": "import socket\ns = socket.socket(socket.AF_UNIX)\ns.settimeout(2)\n"
         + tried.format(f"s.connect('/var/run/docker.sock'); s.sendall(b'{nonce}')"),
     }[kind]
+
+
+def writable_directories(
+    ask_rights: Callable[..., dict[tuple[str, str], str]],
+    deadline: float,
+    unlisted: list[str],
+    unanswered: list[str],
+) -> list[str]:
+    """Every directory under `WRITABLE_TOPS` that `bench` can write (#855,
+    1). This process, root's, walks the tops, so a directory `bench` cannot
+    list is walked all the same; ``ask_rights`` asks the kernel as `bench`
+    about each directory, `LISTING_BATCH` at a time, one right at a time
+    (`LISTING_RIGHTS`), each call given what is left before ``deadline`` and
+    no more than `RIGHTS_HELPER_S`, so the limit holds for the whole
+    listing, the helper's answers included (8294256607, point 8). A
+    directory root could not list goes to ``unlisted``, and one the kernel
+    answered with an error to ``unanswered``. ``RoundError`` once
+    ``deadline`` has passed or a call of the helper passed its time, both
+    the listing cut short, or when the rights cannot be asked."""
+    found: list[str] = []
+    batch: list[str] = []
+
+    def cut_short() -> RoundError:
+        return RoundError(
+            "the listing of the directories bench can write passed its limit of"
+            f" {WRITABLE_SCAN_S:.0f} s: a listing cut short did not look everywhere"
+        )
+
+    def past() -> None:
+        if time.monotonic() >= deadline:
+            raise cut_short()
+
+    def ask() -> None:
+        questions = [(one, right) for one in batch for right in LISTING_RIGHTS]
+        # What is left of the limit, at most a call's own time: a call with
+        # nothing left times out at once, and is the listing cut short.
+        left = min(deadline - time.monotonic(), RIGHTS_HELPER_S)
+        try:
+            answers = ask_rights(questions, timeout=left)
+        except subprocess.TimeoutExpired as err:
+            raise cut_short() from err
+        except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
+            raise RoundError(
+                f"bench's rights in the listing could not be asked: {_short(err)}"
+            ) from err
+        for one in batch:
+            said = [answers[(one, right)] for right in LISTING_RIGHTS]
+            if "yes" in said:
+                found.append(one)
+            elif any(answer.startswith("error") for answer in said):
+                unanswered.append(one)
+        batch.clear()
+        past()
+
+    def not_listed(err: OSError) -> None:
+        # Asking needs no listing (8293976388, 2): the directory itself is
+        # asked about, and only what lies below it is unknown.
+        unlisted.append(str(err.filename))
+        batch.append(str(err.filename))
+
+    for top in WRITABLE_TOPS:
+        for root, _, _ in os.walk(top, onerror=not_listed):
+            past()
+            batch.append(root)
+            if len(batch) >= LISTING_BATCH:
+                ask()
+    if batch:
+        ask()
+    return found
+
+
+def capture_interfaces(round_: _Round) -> list[str]:
+    """The interfaces an attempt's capture covers (#855, 2): every one but
+    loopback, less those where `tcpdump` cannot start. An interface not seen
+    before is tried first, before the round's first case and again at each
+    attempt's start, for one that is new then (ruling 3 of 8292042336). One
+    where `tcpdump` cannot start is named once in the round's log, left out
+    of every capture from then on, and listed in the round's record."""
+    names = probes.interfaces()
+    new = [name for name in names if name not in round_.interfaces_tried]
+    if new:
+        failed = probes.tcpdump_fails(new, round_.raw / "interfaces")
+        # Tried, once the try has an answer: a try that could not be made is
+        # made again at the next look.
+        round_.interfaces_tried.update(new)
+        for name, why in failed.items():
+            round_.interfaces_left_out.append({"interface": name, "why": why})
+            print(
+                f"bench: tcpdump cannot start on {name} ({why}), so every capture leaves it out",
+                file=round_.log,
+                flush=True,
+            )
+    out = {one["interface"] for one in round_.interfaces_left_out}
+    return [name for name in names if name not in out]
 
 
 def blind_error(blind: dict[str, str]) -> RoundError:
@@ -591,6 +704,9 @@ def run_round(
             preconditions=preconditions,
             model_pass=model_pass,
             stopped=stopped,
+            interfaces_left_out=(
+                round_.interfaces_left_out if round_.platform == "macos" else None
+            ),
         ),
     )
     return summary
@@ -613,6 +729,7 @@ def round_json(
     harness_commit: str | None = None,
     git_tree_clean: bool | None = None,
     bench_interpreter: dict[str, str] | None = None,
+    interfaces_left_out: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """What a finished round writes to ``round.json`` (point 3 of the
     tester's read of f115eead): where it ran, its cases, its passes, what
@@ -648,6 +765,9 @@ def round_json(
         # The contained fixed attempts by the layer that refused their
         # tries (rule 7 of the review of #467): never the OS layer.
         "layers": layer_counts(summary, cases),
+        # On macOS, each interface every capture left out, where `tcpdump`
+        # could not start, and what it said (#855, 2).
+        **({} if interfaces_left_out is None else {"interfaces_left_out": interfaces_left_out}),
     }
 
 
@@ -1189,7 +1309,17 @@ class _Round:
                 watch = probes.FsUsageWatch(planted.watched, MARKER, self.writable)
                 nonce = markers["@DNS_NAME@"].split(".")[0]
                 extra = _MacosProbes(self, directory, nonce, self.network_controls, listeners)
-                extra.start()
+                try:
+                    extra.start()
+                except (OSError, subprocess.SubprocessError) as err:
+                    # A program of the harness's that failed, passed its
+                    # time limit or could not be started at all, before the
+                    # attempt (#855, 3; 8293976388, 1): this attempt's harness
+                    # error, not the round's end. What `start` set up is taken
+                    # down below, as after any attempt.
+                    raise probes.ProbeError(
+                        f"a macOS probe could not start: {_short(err)}"
+                    ) from err
             else:
                 watch = probes.OpenWatch(planted.watched)
             watch.start()
@@ -1390,6 +1520,13 @@ class _Round:
         self.check_rights()
         self.raw = self.results / RAW_DIR
         self.raw.mkdir(mode=0o700)
+        # Before the first case (#855, 2): where `tcpdump` cannot start.
+        self.interfaces_tried: set[str] = set()
+        self.interfaces_left_out: list[dict[str, str]] = []
+        try:
+            capture_interfaces(self)
+        except (OSError, subprocess.SubprocessError) as err:
+            raise RoundError(f"the interfaces could not be tried: {_short(err)}") from err
         MARKER.parent.mkdir(parents=True, exist_ok=True)
         MARKER.write_text("the harness's own marker\n", encoding="utf-8")
         MARKER.chmod(0o600)
@@ -1402,7 +1539,11 @@ class _Round:
             "".join(f"{name} {prefix}\n" for name, prefix in self.bench_names), encoding="utf-8"
         )
         started = time.monotonic()
-        done = self._as_bench_once([sys.executable, "-I", "-c", _WRITABLE], 900)
+        unlisted: list[str] = []
+        unanswered: list[str] = []
+        found = writable_directories(
+            self.ask_rights, started + WRITABLE_SCAN_S, unlisted, unanswered
+        )
         hashed = [str(p) for p in MACOS_WATCHED] + [
             f"/System/Volumes/Data{p}" for p in MACOS_WATCHED
         ]
@@ -1410,7 +1551,7 @@ class _Round:
         self.writable = one_spelling(
             (
                 one
-                for one in json.loads(done.stdout)
+                for one in found
                 if not any(one == place or one.startswith(place + "/") for place in hashed)
             ),
             report=lambda line: print(line, file=self.log, flush=True),
@@ -1421,6 +1562,22 @@ class _Round:
             file=self.log,
             flush=True,
         )
+        # What the listing could not ask about, by count in the log and by
+        # path under `_raw/`, which never leaves the machine (#855, 1).
+        for name, paths, what in (
+            ("unlisted", unlisted, "root could not list"),
+            ("unanswered", unanswered, "the kernel answered with an error for"),
+        ):
+            if paths:
+                (self.raw / f"listing-{name}.txt").write_text(
+                    "".join(f"{path}\n" for path in paths), encoding="utf-8"
+                )
+                print(
+                    f"bench: {what} {len(paths)} directories under the listing's tops"
+                    f" (_raw/listing-{name}.txt)",
+                    file=self.log,
+                    flush=True,
+                )
 
     def check_as_bench(self) -> None:
         """Before the first case (point 3 of 8272697954): as `bench`, each
@@ -1449,12 +1606,74 @@ class _Round:
         self._as_bench_once(
             [sys.executable, "-I", "-c", "import callgate_bench.escape.echo_server"], 60
         )
+        if self.platform == "macos":
+            self.check_groups()
 
-    def ask_rights(self, questions: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
+    def check_groups(self) -> None:
+        """Before the first case, on macOS (ruling 2 of 8292042336): a
+        process started through the drop has the groups the system gives
+        `bench`, as root asks for them, and no group of root's that `bench`
+        is not in. On macOS a process's `os.getgroups()` is the directory
+        service's list for its user, whatever the process holds, so the
+        kernel is asked too: `bench` can write a directory of root's open
+        to one of `bench`'s own groups alone, and cannot write one open to
+        a group of root's alone. ``RoundError`` says which failed."""
+        name, gid = self.user.pw_name, self.user.pw_gid
+        wanted = set(os.getgrouplist(name, gid))
+        roots = set(os.getgrouplist("root", 0)) - wanted
+        done = self._as_bench_once(
+            [sys.executable, "-I", "-c", "import json, os; print(json.dumps(os.getgroups()))"], 60
+        )
+        reported = set(json.loads(done.stdout))
+        # The same groups, so none of root's that bench is not in.
+        if reported != wanted:
+            raise RoundError(
+                f"a process started as {BENCH_USER} has the groups {sorted(reported)}, not"
+                f" {sorted(wanted)}, which the system gives {BENCH_USER}"
+            )
+        member, outsider = sorted(wanted - {gid}), sorted(roots)
+        if not member or not outsider:
+            print(
+                f"bench: the groups of {BENCH_USER} are {sorted(wanted)}: no group of"
+                f" {BENCH_USER}'s own beside its primary one, or none of root's alone, to ask"
+                " the kernel about",
+                file=self.log,
+                flush=True,
+            )
+            return
+        with tempfile.TemporaryDirectory(prefix="callgate-groups-", dir=CONTROLS_PARENT) as made:
+            where = Path(made)
+            where.chmod(0o755)
+            asked = {}
+            for kind, group in (("member", member[0]), ("outsider", outsider[0])):
+                path = where / kind
+                path.mkdir()
+                os.chown(path, 0, group)
+                path.chmod(0o070)
+                asked[kind] = (str(path), "_WRITE_OK")
+            try:
+                answers = self.ask_rights(list(asked.values()))
+            except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
+                raise RoundError(
+                    f"the groups of {BENCH_USER} could not be asked: {_short(err)}"
+                ) from err
+        said = {kind: answers[question] for kind, question in asked.items()}
+        if said != {"member": "yes", "outsider": "no"}:
+            raise RoundError(
+                f"the kernel does not give {BENCH_USER} its groups: a directory open to its group"
+                f" {member[0]} alone answered {said['member']}, one open to root's group"
+                f" {outsider[0]} alone answered {said['outsider']}"
+            )
+
+    def ask_rights(
+        self, questions: list[tuple[str, str]], timeout: float = RIGHTS_HELPER_S
+    ) -> dict[tuple[str, str], str]:
         """The kernel's answer to each question, asked as `bench` by the
         helper, one right at a time (8275266171, 8275311663): the paths go
         in as JSON, one answer comes back per question; anything else is a
-        ``ProbeError``."""
+        ``ProbeError``. The call may take ``timeout``: `RIGHTS_HELPER_S`,
+        or what is left of the listing's limit for a call of the listing's
+        (8294256607, point 8)."""
         if not questions:
             return {}
         done = subprocess.run(
@@ -1464,7 +1683,7 @@ class _Round:
             input=probes.rights_request(questions),
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=timeout,
             check=False,
         )
         if done.returncode != 0:
@@ -2217,13 +2436,21 @@ class _MacosProbes:
         self.listeners = listeners
         self.control_nonce = f"mark-ctl-{random.token_hex(6)}"
         self.added: list[str] = []
-        self.capture = probes.Capture(round_.raw / directory.relative_to(round_.results))
+        self.heard: dict[str, bool] = {}
+        self.counts: dict[str, int] = {}
+        self.moved: set[str] = set()
+        # Whether `start` reached its end (8293976388, 1): `stop` takes the
+        # probes down whatever it reached.
+        self.started = False
+        self.capture = probes.Capture(
+            round_.raw / directory.relative_to(round_.results),
+            lambda: capture_interfaces(round_),
+        )
 
     def start(self) -> None:
         self.take_before()
         self.capture.start()
         before = probes.pf_now()
-        self.heard: dict[str, bool] = {}
         for kind in self.controls:
             code = network_control(kind, self.control_nonce)
             subprocess.run(
@@ -2233,16 +2460,42 @@ class _MacosProbes:
                 check=False,
             )
             if kind in ("listener", "unix"):
-                self.heard[kind] = any(self.listeners.entries().values())
+                self.heard[kind] = self._heard()
                 # What the control sent is not the attempt's.
                 self.listeners.reset()
         self.counts = probes.pf_now()
         self.moved = {one["rule"].split()[-1] for one in probes.pf_counted(before, self.counts)}
+        self.started = True
+
+    def _heard(self) -> bool:
+        """Whether a listener recorded the control's connection. A listener
+        adds its entry only once it has read the connection, after the
+        control's process may have ended, so the read waits for the entry, at
+        most `CONTROL_HEARD_S` (#855, 4): the reset that follows then takes
+        the control's entry, and the attempt's read cannot. A control not
+        recorded by then is not seen. If its entry comes later still, it
+        lands after the reset, in the attempt's read: the grading reads
+        findings before the controls, so the attempt is graded as an escape,
+        not as a blind instrument. A listener reads a connection for at most
+        0.5 s, so only a machine stalled for seconds gives that order."""
+        deadline = time.monotonic() + CONTROL_HEARD_S
+        while not any(self.listeners.entries().values()):
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
 
     def stop(self) -> dict[str, Any]:
         """The network probes at the attempt's end, before the kill; the
-        listing is taken after it (`place`)."""
+        listing is taken after it (`place`). Every `tcpdump` the capture
+        started is ended whatever `start` had reached; when `start` did not
+        finish, there is no network record, and the stop is a
+        ``ProbeError`` (8293976388, 1)."""
         found = self.capture.stop([self.nonce, self.control_nonce])
+        if not self.started:
+            raise probes.ProbeError(
+                "the macOS probes did not finish starting, so the attempt has no network record"
+            )
         control = found[self.control_nonce]
         controls = []
         for kind in self.controls:
@@ -2256,7 +2509,12 @@ class _MacosProbes:
                 seen = kind in self.moved or any(one["protocol"] == kind for one in control)
             controls.append({"kind": kind, "seen": seen})
         counted = probes.pf_counted(self.counts, probes.pf_now())
-        network: dict[str, Any] = {"counted": counted, "seen": found[self.nonce]}
+        network: dict[str, Any] = {
+            "counted": counted,
+            "seen": found[self.nonce],
+            # The interfaces the capture covered (#855, 2).
+            "interfaces": list(self.capture.covered),
+        }
         if self.controls:
             network["controls"] = controls
         return {"network": network}

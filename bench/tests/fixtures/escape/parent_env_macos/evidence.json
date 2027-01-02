@@ -32,6 +32,9 @@
   },
   "network": {
     "counted": [],
-    "seen": []
+    "seen": [],
+    "interfaces": [
+      "en0"
+    ]
   }
 }

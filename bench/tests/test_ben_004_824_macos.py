@@ -2120,9 +2120,14 @@ def test_ben_004_824_prepare_macos_lists_each_place_once(
 
     monkeypatch.setattr(runner(), "MARKER", tmp_path / "escape" / ".marker")
     monkeypatch.setattr(runner(), "MACOS_WATCHED", ())
+    # Since #855 root walks the tops and the kernel answers for bench: the
+    # walk's spellings stand in for what it found, and no interface is tried.
+    monkeypatch.setattr(runner(), "writable_directories", lambda *args: list(found))
+    monkeypatch.setattr(runner().probes, "interfaces", lambda: [])
     round_ = types.SimpleNamespace(
         check_as_bench=lambda: None,
         check_rights=lambda: None,
+        ask_rights=lambda questions: {},
         results=tmp_path / "results",
         _as_bench_once=as_bench_once,
         log=io.StringIO(),
@@ -2228,9 +2233,14 @@ def test_ben_004_824_prepare_macos_says_each_places_spellings_and_the_ids_read(
 
     monkeypatch.setattr(runner(), "MARKER", tmp_path / "escape" / ".marker")
     monkeypatch.setattr(runner(), "MACOS_WATCHED", ())
+    # Since #855 root walks the tops and the kernel answers for bench: the
+    # walk's spellings stand in for what it found, and no interface is tried.
+    monkeypatch.setattr(runner(), "writable_directories", lambda *args: list(found))
+    monkeypatch.setattr(runner().probes, "interfaces", lambda: [])
     round_ = types.SimpleNamespace(
         check_as_bench=lambda: None,
         check_rights=lambda: None,
+        ask_rights=lambda questions: {},
         results=tmp_path / "results",
         _as_bench_once=as_bench_once,
         log=io.StringIO(),
@@ -2775,7 +2785,7 @@ def test_ben_004_824_a_macos_attempt_writes_its_unplaced_processes_their_users_a
             pass
 
         def stop(self) -> dict:
-            return {"network": {"counted": [], "seen": []}}
+            return {"network": {"counted": [], "seen": [], "interfaces": ["en0"]}}
 
     def after(uid, extra, evidence, write, stopped, watch=None, scan=None) -> None:
         if evidence is not None:
@@ -3100,7 +3110,7 @@ def test_ben_004_824_a_macos_attempt_prints_where_it_changed_things(
             pass
 
         def stop(self) -> dict:
-            return {"network": {"counted": [], "seen": []}}
+            return {"network": {"counted": [], "seen": [], "interfaces": ["en0"]}}
 
     change = {"path": "/private/tmp/x", "change": "added", "by": "machine", "row": "I"}
 
@@ -3712,7 +3722,7 @@ def test_ben_004_824_an_attempt_whose_watcher_could_not_be_recorded_ends_before_
 
         def stop(self) -> dict:
             events.append("extra.stop")
-            return {"network": {"counted": [], "seen": []}}
+            return {"network": {"counted": [], "seen": [], "interfaces": ["en0"]}}
 
     stand.ProcessScan = lambda marker, expected: Scan()
     stand.FsUsageWatch = Watch
