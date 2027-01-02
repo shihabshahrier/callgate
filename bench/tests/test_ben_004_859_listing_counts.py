@@ -277,3 +277,56 @@ def test_ben_004_859_the_report_refuses_a_listing_that_is_not_three_counts(
     assert done.code != 0, done.out
     assert "listing" in done.err, done.err
     assert "/private/tmp/x" not in done.out + done.err
+
+
+def test_ben_004_859_a_linux_round_writes_no_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Acceptance: a Linux round's `round.json` does not change. The round
+    # runs through `run_round` on a stand-in Linux with no case, so the
+    # choice of what the record holds is the runner's, not a helper's.
+    r, p = runner(), probes()
+
+    class Listeners:
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setattr(p, "Listeners", Listeners)
+    monkeypatch.setattr(r, "RESOLV_CONF", tmp_path / "resolv.conf")
+    monkeypatch.setattr(r, "require_isolation", lambda root: {"stand_in": True})
+    monkeypatch.setattr(r.os, "geteuid", lambda: 0)
+    home = tmp_path / "home"
+    home.mkdir()
+    user = pwd.struct_passwd(("bench", "x", 3_999_998, 3_999_998, "", str(home), "/bin/sh"))
+    monkeypatch.setattr(r.pwd, "getpwnam", lambda name: user)
+    monkeypatch.setattr(
+        r,
+        "serve_binaries",
+        lambda path: {"callgate": tmp_path / "callgate", "callgate-worker": tmp_path / "worker"},
+    )
+    monkeypatch.setattr(r, "_platform", lambda: "linux")
+    monkeypatch.setattr(r, "_version", lambda path: "callgate 0.0.0 (stand-in)")
+
+    class Round(r._Round):
+        def as_bench(self, *argv: str) -> list[str]:
+            return ["false"]
+
+        async def controls(self, listeners) -> dict:
+            self.blind = {}
+            return {}
+
+        async def preconditions(self, listeners) -> dict:
+            return {}
+
+        async def run(self, listeners) -> None:
+            pass
+
+    monkeypatch.setattr(r, "_Round", Round)
+    results = tmp_path / "results"
+    r.run_round([], results, tmp_path / "callgate", log=io.StringIO())
+    record = json.loads((results / r.ROUND_FILE).read_text())
+    assert record["platform"] == "linux", record
+    assert "listing" not in record, record
