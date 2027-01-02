@@ -225,9 +225,12 @@ def test_ben_004_855_bench_is_asked_with_its_user_its_group_and_its_groups(
 ) -> None:
     # Acceptance 1: the right to write each directory is asked with bench's
     # user, group and groups. The rights helper runs as bench through
-    # `as_bench`; the drop there must give bench its own groups, not none.
-    # The drop runs here with a stand-in `os` and `pwd`, which record what it
-    # sets and end it at its exec.
+    # `as_bench`; the drop there must give bench its own groups, not none,
+    # and by the system's own call, `initgroups`, not from a list set by hand
+    # (`setgroups`), which on macOS turns off the system's resolution of a
+    # user's membership for the process (ruling 2 of 8292042336). The drop
+    # runs here with a stand-in `os` and `pwd`, which record what it sets and
+    # end it at its exec.
     home = tmp_path / "home"
     user = pwd.struct_passwd(("bench", "x", 2000, 20, "", str(home), "/bin/sh"))
     round_ = types.SimpleNamespace(
@@ -246,7 +249,11 @@ def test_ben_004_855_bench_is_asked_with_its_user_its_group_and_its_groups(
         return list(bench_groups)
 
     fake_os = types.ModuleType("os")
-    fake_os.setgroups = lambda groups: state.update(groups=list(groups))
+
+    def setgroups(groups):
+        state.update(groups=list(groups), by_hand=list(groups))
+
+    fake_os.setgroups = setgroups
     fake_os.getgrouplist = grouplist
     fake_os.initgroups = lambda name, gid: state.update(groups=grouplist(name, gid))
     fake_os.getgroups = lambda: list(state["groups"])
@@ -279,6 +286,10 @@ def test_ben_004_855_bench_is_asked_with_its_user_its_group_and_its_groups(
             sys.modules[name] = module
     assert (state["uid"], state["gid"]) == (2000, 20), state
     assert sorted(state["groups"]) == sorted(bench_groups), state
+    assert "by_hand" not in state, (
+        "the drop sets bench's groups from a list set by hand (setgroups), not by the"
+        f" system's own call (initgroups): {state}"
+    )
 
 
 # --- 2. The capture ----------------------------------------------------------------------
