@@ -17,6 +17,7 @@
 //! the first batch. Strings the generator almost never makes, refused only
 //! for a word of them, have a row of their own.
 
+mod escapes;
 #[allow(dead_code)]
 mod today;
 
@@ -87,6 +88,10 @@ fn agree(layout: &Both, strings: &[String]) {
     assert!(named > 0, "layout {}: no string named a path", layout.name);
 }
 
+/// Protected directories named as a cut of rule 5 cuts: each name holds a
+/// separator, a space or a quote.
+const CUT_NAMES: [&str; 5] = ["/p/x,y", "/q/a=b", "/p/a b", "/p/it's", "/p/h#:"];
+
 /// Criterion 1, the differential's layout: the corpus and the job's cases.
 #[test]
 fn gat_002_814_the_check_answers_as_before_for_the_differentials_strings() {
@@ -95,10 +100,8 @@ fn gat_002_814_the_check_answers_as_before_for_the_differentials_strings() {
     agree(&layout, &generated(CASES));
 }
 
-/// Criterion 1, the layouts where the shorter ways do not apply, or apply
-/// with other paths: the corpus and the job's first batch.
-#[test]
-fn gat_002_814_the_check_answers_as_before_in_every_layout() {
+/// The other layouts.
+fn layouts() -> Vec<Both> {
     let project = [
         "/home/u/work/acme/callgate.toml",
         "/home/u/work/acme/callgate.lock",
@@ -109,7 +112,7 @@ fn gat_002_814_the_check_answers_as_before_in_every_layout() {
         "/home/u/.local/share/callgate/keychain-names",
         "/home/u/.local/share/callgate/init-undo.json",
     ];
-    let layouts = [
+    vec![
         // A project beside callgate's own directory, as `serve` sets it.
         both(
             "a project",
@@ -179,10 +182,16 @@ fn gat_002_814_the_check_answers_as_before_in_every_layout() {
             None,
             &[],
         ),
-    ];
+    ]
+}
+
+/// Criterion 1, the layouts where the shorter ways do not apply, or apply
+/// with other paths: the corpus and the job's first batch.
+#[test]
+fn gat_002_814_the_check_answers_as_before_in_every_layout() {
     let mut strings = corpus();
     strings.extend(generated(BATCH));
-    for layout in &layouts {
+    for layout in &layouts() {
         agree(layout, &strings);
     }
 }
@@ -304,5 +313,266 @@ fn gat_002_814_the_strings_of_the_shorter_ways_mistakes_are_refused() {
             "layout {}: {text:?} is not refused ({mistake})",
             layout.name
         );
+    }
+}
+
+/// The layouts in which a base itself decodes into a protected directory,
+/// and one whose directories' names the cuts cut (#822).
+fn layouts_of_822() -> Vec<Both> {
+    vec![
+        both(
+            "a home that decodes into a protected directory",
+            &["/p/callgate.toml"],
+            &["/home/u/keys"],
+            "/p",
+            Some("/home/u/k%65ys"),
+            &[],
+        ),
+        both(
+            "a home that decodes under a protected directory",
+            &["/p/callgate.toml"],
+            &["/home/u/keys"],
+            "/p",
+            Some("/home/u%2fkeys"),
+            &[],
+        ),
+        both(
+            "a working directory that decodes into a protected directory",
+            &["/p/callgate.toml"],
+            &["/p/state"],
+            "/p/st%61te",
+            Some(HOME),
+            &[],
+        ),
+        both(
+            "names the cuts cut",
+            &["/p/callgate.toml"],
+            &CUT_NAMES,
+            "/p",
+            Some(HOME),
+            &[],
+        ),
+    ]
+}
+
+/// #822, criterion 2: texts with a `%` in every kind of piece, real escapes
+/// and not, get the answer they got before, in every layout.
+#[test]
+fn gat_002_822_a_text_with_a_percent_sign_is_answered_as_before_in_every_layout() {
+    let mut all = layouts();
+    all.push(differential_layout());
+    all.extend(layouts_of_822());
+    let texts = escapes::texts(40_000);
+    std::thread::scope(|scope| {
+        for layout in &all {
+            scope.spawn(|| agree(layout, &texts));
+        }
+    });
+}
+
+/// #822: a text for each condition under which work is left out (the second
+/// reader's, 8280749125 and 8284539840). Each is answered as it was, and
+/// the other way with its condition gone; random texts show some of them a
+/// few times in 100,000.
+#[test]
+fn gat_002_822_the_texts_of_each_condition_are_answered_as_before() {
+    let layout = |dirs: &[&str], cwd: &str, home: &str| {
+        both("its own", &["/c/callgate.toml"], dirs, cwd, Some(home), &[])
+    };
+    let state = || layout(&["/p/state"], "/p", HOME);
+    let root = || layout(&["/p/state"], "/", HOME);
+    let in_state = || layout(&["/p/state"], "/p/st%61te", HOME);
+    let keys = || layout(&["/home/u/keys"], "/p", "/home/u/k%65ys");
+    let cases = [
+        (
+            state(),
+            "%2%66%2573tate",
+            true,
+            "P1 looks in the decoded form",
+        ),
+        (
+            in_state(),
+            "%",
+            true,
+            "P1's exception, the working directory",
+        ),
+        (keys(), "~/%", true, "P1's exception, the home"),
+        (
+            root(),
+            "proc%2f%ef%bc%8f",
+            true,
+            "P2 looks in the decoded form",
+        ),
+        (root(), "=proc%2f%2c", true, "P2 looks in the decoded token"),
+        (
+            root(),
+            "%\ndev%2ffd",
+            true,
+            "P3 reads a word with an escape",
+        ),
+        (keys(), "a ~/=%", true, "P3's exception, the home"),
+        (state(), "p'%2fst%61te", true, "P5a: an escape is a mark"),
+        (
+            layout(&["/home/u/keys"], "/p", "/home/u%2fkeys"),
+            "%2c~/%",
+            true,
+            "P5a: every `%` is a mark, for the home",
+        ),
+        (
+            in_state(),
+            "/x,%",
+            true,
+            "P5a: every `%` is a mark, for the working directory",
+        ),
+        (
+            layout(&["/p/x,y"], "/p", HOME),
+            "%3a/p//../x,y",
+            false,
+            "P5a: a name that a cut splits is passed over",
+        ),
+    ];
+    for (layout, text, refused, condition) in cases {
+        assert_eq!(
+            layout.today.names(text),
+            refused,
+            "{condition}: {text:?}, as it was"
+        );
+        assert_eq!(layout.now.names(text), refused, "{condition}: {text:?}");
+    }
+}
+
+/// #822: the same facts where a base itself holds a `%`, so that every form
+/// is read: here breaking a fact changes an answer, which another path does
+/// not give back. The random row found the texts (the tester's, 8286451324).
+#[test]
+fn gat_002_822_each_fact_shows_where_a_base_holds_a_percent_sign() {
+    let layout = |dirs: &[&str], cwd: &str, home: &str| {
+        both("its own", &["/c/callgate.toml"], dirs, cwd, Some(home), &[])
+    };
+    let in_state = || layout(&["/p/state"], "/p/st%61te", HOME);
+    let keys = || layout(&["/home/u/keys"], "/p", "/home/u/k%65ys");
+    let cases = [
+        (in_state(), "%252f..", true, "rule 5 decodes once"),
+        (keys(), "~%2525", false, "no trim takes a `%`"),
+        (in_state(), "%2E%2e", false, "no trim takes a hex digit"),
+        (keys(), "a~/%?x", false, "the same, up to a `?`"),
+        (
+            layout(&["/p/\u{e9}t"], "/p/x%41", HOME),
+            "/p/%c3/%a9t",
+            false,
+            "a `/` ends an unfinished character",
+        ),
+        (
+            keys(),
+            "te%h%23:(%25%~/k%65ysh%23:",
+            false,
+            "no cut is at a `%`",
+        ),
+    ];
+    for (layout, text, refused, fact) in cases {
+        assert_eq!(
+            layout.today.names(text),
+            refused,
+            "{fact}: {text:?}, as it was"
+        );
+        assert_eq!(layout.now.names(text), refused, "{fact}: {text:?}");
+    }
+}
+
+/// #822, P5a: a name that one cut splits is read in the tokens of a cut that
+/// does not: the quotes hold `file:p/x,y`, which a URL reader reads as
+/// `/p/x,y`, and the cut at `,` only its halves (8284466990).
+#[test]
+fn gat_002_822_a_name_that_a_cut_splits_is_read_in_a_cut_that_does_not() {
+    let layout = both(
+        "a working directory apart",
+        &["/c/callgate.toml"],
+        &["/p/x,y"],
+        "/w",
+        Some(HOME),
+        &[],
+    );
+    for (text, refused) in [("a=\"file:p/x,y\"", true), ("a=\"file:p/x,z\"", false)] {
+        assert_eq!(layout.today.names(text), refused, "{text:?}, as it was");
+        assert_eq!(layout.now.names(text), refused, "{text:?}");
+    }
+}
+
+/// #822, P5b: a token answered no in one reading stands for itself alone in
+/// the next. The first token is in both readings; the second, a byte apart
+/// from it once its letter is decoded, names the path, which only a URL
+/// reader's reading of a token shows (`file:p/state` is `/p/state`).
+#[test]
+fn gat_002_822_a_token_answered_no_does_not_answer_for_another() {
+    let layout = both(
+        "a working directory apart",
+        &["/c/callgate.toml"],
+        &["/p/state"],
+        "/w",
+        Some(HOME),
+        &[],
+    );
+    for (text, refused) in [
+        ("file:q/state,file:\\u0070/state", true),
+        ("file:q/state,file:\\u0071/state", false),
+    ] {
+        assert_eq!(layout.today.names(text), refused, "{text:?}, as it was");
+        assert_eq!(layout.now.names(text), refused, "{text:?}");
+    }
+}
+
+/// #822: the three facts the argument for leaving work out rests on. Rule 1
+/// decodes three rounds, and rule 5 once more and in one place; no character
+/// a token is cut or trimmed at is a `%` or a hex digit; and a `/` ends an
+/// unfinished character. Each text is written so deep that only rule 5's own
+/// decoding shows its path.
+#[test]
+fn gat_002_822_rule_5_decodes_once_and_no_cut_or_trim_takes_part_of_an_escape() {
+    let layout = both(
+        "its own",
+        &["/c/callgate.toml"],
+        &["/p/state", "/p/\u{e9}t"],
+        "/p",
+        Some(HOME),
+        &[],
+    );
+    // `escape`, decoded to itself after the three rounds of rule 1.
+    let deep = |escape: &str| escape.replace('%', "%252525");
+    let cases = [
+        (deep("/p/st%61te"), true, "decoded once after the rounds"),
+        (
+            deep("/p/st%2561te"),
+            false,
+            "a fifth decoding: rule 5 decodes once",
+        ),
+        (
+            deep("x,\"%2e/stat%65\",x"),
+            true,
+            "a `%` at a token's start and a hex digit at its end stay in it",
+        ),
+        (
+            deep("x \u{a0}%2e/stat%65?q"),
+            true,
+            "the same, trimmed and up to a `?`",
+        ),
+        (
+            deep("%c3/../%c3%a9t"),
+            true,
+            "a `/` ends the character before it",
+        ),
+        (
+            deep("/p/st%61te,xstate"),
+            true,
+            "the tokens are read in order, an escape's before a later name's",
+        ),
+        (deep("%c3/%a9t"), false, "no character is made across a `/`"),
+    ];
+    for (text, refused, fact) in cases {
+        assert_eq!(
+            layout.today.names(&text),
+            refused,
+            "{fact}: {text:?}, as it was"
+        );
+        assert_eq!(layout.now.names(&text), refused, "{fact}: {text:?}");
     }
 }

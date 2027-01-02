@@ -12,10 +12,13 @@ use std::sync::atomic::AtomicBool;
 // Test code, as this whole file is: said here and at [`strings`] too, since
 // the check of the crate's sources (`gat_003_…`) reads each file alone.
 #[cfg(test)]
-use callgate_testkit::protected_strings;
+use callgate_testkit::{protected_strings, source_text};
 use serde_json::{Value, json};
 
-use super::{ADDED, FIRST_COUNT, PASSES, Pass, ProtectedPaths, READ, Units};
+use super::{
+    ADDED, Answered, FIRST_COUNT, KEPT_BYTES, KEPT_ENTRY, KEPT_TOKEN, PASSES, Pass, ProtectedPaths,
+    READ, Units,
+};
 use crate::{ArgumentCheck, PathCheck as _};
 
 /// Every pass, by its number.
@@ -44,6 +47,8 @@ const NAMES: [Pass; PASSES] = [
     Pass::SkeletonMade,
     Pass::Name,
     Pass::Link,
+    Pass::LinkDecoded,
+    Pass::DecodedLink,
     Pass::HeldLink,
     Pass::LinkWords,
     Pass::LinkMarks,
@@ -59,12 +64,18 @@ const NAMES: [Pass; PASSES] = [
     Pass::UrlParts,
     Pass::DirName,
     Pass::Escape,
+    Pass::DirDecoded,
+    Pass::DecodedDirName,
     Pass::DirPath,
     Pass::Walk,
     Pass::WalkParts,
     Pass::WalkDir,
     Pass::DirCuts,
+    Pass::DirMarks,
+    Pass::DirMarksFound,
+    Pass::DirCut,
     Pass::DirToken,
+    Pass::Answered,
     Pass::Source,
     Pass::SourceForm,
     Pass::DirBase,
@@ -370,12 +381,14 @@ fn gat_002_815_the_count_runs_over_the_whole_call() {
 
 /// A path's units are those of the path as it is read: the same text takes
 /// more under a longer base, once for each base, and under more protected
-/// names. From inside a protected directory a path of the text is a protected
-/// one, so that check ends at it, and its units say nothing of the others'.
+/// names. The text holds a protected directory's last component, without
+/// which rule 5 makes no path of it (#822). From inside a protected directory
+/// a path of the text is a protected one, so that check ends at it, and its
+/// units say nothing of the others'.
 #[test]
 fn gat_002_815_the_units_follow_the_setup() {
     let setups = setups();
-    let text = json!("100% a/b,c/../d ~/e% dev/x;y=proc/z");
+    let text = json!("100% a/xstate,c/../d ~/xstate dev/x;y=proc/z");
     let units: Vec<(&str, (u64, bool))> = setups
         .iter()
         .map(|(setup, paths)| (*setup, whole(paths, &text)))
@@ -432,4 +445,180 @@ fn gat_002_815_a_check_in_a_slot_gives_the_same_answer() {
     }
     assert!(wrong.is_empty(), "{} wrong: {}", wrong.len(), wrong[0]);
     assert!(stopped > 0, "no string passed the second count");
+}
+
+/// The paths `serve` sets for a project and a default home: the protected
+/// directory's last component is `callgate`.
+#[cfg(test)]
+fn as_serve_sets_them() -> ProtectedPaths {
+    let state = "/home/u/.local/share/callgate";
+    ProtectedPaths::new(
+        [
+            "/home/u/work/acme/callgate.toml".to_owned(),
+            "/home/u/work/acme/callgate.lock".to_owned(),
+            format!("{state}/journal.db"),
+            format!("{state}/keychain-names"),
+        ],
+        [state.to_owned()],
+        "/home/u/work/acme".to_owned(),
+        Some("/home/u".to_owned()),
+    )
+}
+
+/// The bytes `passes` read in a check of `text`, which names nothing.
+#[cfg(test)]
+fn read_by<const N: usize>(paths: &ProtectedPaths, text: &str, passes: [Pass; N]) -> [usize; N] {
+    taken();
+    let (_, named) = whole(paths, &json!(text));
+    assert!(!named, "the text names no protected path");
+    let (read, _) = taken();
+    passes.map(|pass| usize::try_from(read[pass as usize]).expect("a small number"))
+}
+
+/// #822: source code of this repository that holds the protected directory's
+/// last component, a `%` and a `\\`: rule 5 reads the tokens around the name
+/// and the escapes, each once for all the readings. Before, it cut every
+/// token of every form, 23 bytes for each byte of the readings, and read 16.
+#[test]
+fn gat_002_822_source_code_with_the_name_is_read_around_it() {
+    let paths = as_serve_sets_them();
+    for len in [12 << 10, source_text::PINNED_BYTES] {
+        let text = source_text::pinned(len);
+        let readings: usize = super::readings(&text).iter().map(String::len).sum();
+        let [tokens, sources] = read_by(&paths, &text, [Pass::DirToken, Pass::Source]);
+        assert!(
+            tokens <= 6 * readings && sources <= 9 * readings,
+            "{len} bytes, {readings} in its readings: {tokens} bytes of tokens cut, \
+             {sources} of sources read"
+        );
+    }
+}
+
+/// #822: the same source with the name changed by a letter: a `%` in it
+/// makes rule 5 read nothing apart (P1).
+#[test]
+fn gat_002_822_source_code_without_the_name_is_not_cut() {
+    let paths = as_serve_sets_them();
+    for len in [12 << 10, source_text::PINNED_BYTES] {
+        let text = source_text::without_the_name(&source_text::pinned(len));
+        let read = read_by(&paths, &text, [Pass::Walk, Pass::DirToken, Pass::Source]);
+        assert_eq!(read, [0; 3], "{len} bytes: walked, cut and read by rule 5");
+    }
+}
+
+/// #822: a `%` that decodes to nothing, as in a format or a remainder, makes
+/// rule 4 resolve no path (P2), and no word be read as a string of its own
+/// (P3).
+#[test]
+fn gat_002_822_a_percent_sign_that_decodes_to_nothing_costs_no_path_and_no_word() {
+    let paths = as_serve_sets_them();
+    let text = "the device took %d of %s, process 100% n";
+    let [paths_read, readings] = read_by(&paths, text, [Pass::LinkBase, Pass::Reading]);
+    assert_eq!(paths_read, 0, "bytes of paths rule 4 resolved");
+    assert_eq!(readings, text.len(), "bytes read as one string or a word");
+    // In a text that is not ASCII each word is asked whether it is simple:
+    // only the one that is not ASCII is read.
+    let text = "\u{e9} took %d of %s";
+    let [readings] = read_by(&paths, text, [Pass::Reading]);
+    assert_eq!(readings, text.len() + "\u{e9}".len(), "{text:?}");
+}
+
+/// #822, P1: an escape that decodes to no protected directory's last
+/// component makes rule 5 read nothing apart.
+#[test]
+fn gat_002_822_an_escape_that_makes_no_name_is_not_walked_or_cut() {
+    let paths = as_serve_sets_them();
+    let read = read_by(
+        &paths,
+        "a%20b c%2fd",
+        [Pass::Walk, Pass::DirToken, Pass::Source],
+    );
+    assert_eq!(read, [0; 3], "walked, cut and read by rule 5");
+}
+
+/// #822, P2: an escape that decodes to something else than `proc/` or `dev/`
+/// makes rule 4 resolve no path, also in a text that holds `proc`.
+#[test]
+fn gat_002_822_an_escape_that_makes_no_link_costs_no_path() {
+    let paths = as_serve_sets_them();
+    let [paths_read] = read_by(&paths, "process a%20b c%2fd", [Pass::LinkBase]);
+    assert_eq!(paths_read, 0, "bytes of paths rule 4 resolved");
+}
+
+/// #822, P4: a form's copy with `\\` read as `/`, and the form without control
+/// characters, are made once for rules 4 and 5.
+#[test]
+fn gat_002_822_rule_5_takes_the_copies_rule_4_made() {
+    let paths = as_serve_sets_them();
+    let text = "a\\qz";
+    let read = read_by(&paths, text, [Pass::Controls, Pass::Slashed]);
+    assert_eq!(read, [text.len(); 2], "controls looked for, and `\\`");
+}
+
+/// #822, P5b: a token answered no in one reading is not read again in the
+/// next. Rule 5 reads each form whole, and the token that holds the name
+/// once: the text has two readings, and the first also a form with `\\` read
+/// as `/`.
+#[test]
+fn gat_002_822_a_token_answered_no_is_read_once_for_all_readings() {
+    let paths = as_serve_sets_them();
+    let (token, rest) = ("a/qcallgate", "b\\u0071");
+    let text = format!("{token},{rest}");
+    let [sources] = read_by(&paths, &text, [Pass::Source]);
+    let unescaped = format!("{token},bq");
+    assert_eq!(sources, 2 * text.len() + unescaped.len() + token.len());
+}
+
+/// #822, P5b (8284505856, 8284539840): what a check keeps is bounded in
+/// bytes, each token counted with its entry, so short tokens reach the bound
+/// too. The last that fits is kept and the next is not; nor is a long one.
+#[test]
+fn gat_002_822_what_a_check_keeps_is_bounded_with_each_entry() {
+    let answered = Answered::default();
+    let token = |i: usize| format!("{i:08}");
+    let fit = KEPT_BYTES / (8 + KEPT_ENTRY);
+    assert!(
+        8 * fit < KEPT_BYTES / 4,
+        "the entries reach the bound, not the text"
+    );
+    for i in 0..=fit {
+        answered.keep(&token(i));
+    }
+    assert!(answered.holds(&token(0)) && answered.holds(&token(fit - 1)));
+    assert!(!answered.holds(&token(fit)), "one past the bound is kept");
+
+    let answered = Answered::default();
+    for (len, kept) in [(KEPT_TOKEN, true), (KEPT_TOKEN + 1, false)] {
+        let token = "a".repeat(len);
+        answered.keep(&token);
+        assert_eq!(answered.holds(&token), kept, "{len} bytes");
+    }
+}
+
+/// #822, P5b: past the bound a token is read again in each reading, and the
+/// check still answers: as many tokens as are kept and a tenth more, each in
+/// two readings.
+#[test]
+fn gat_002_822_past_the_bound_a_token_is_read_again() {
+    let paths = as_serve_sets_them();
+    let token = |i: usize| format!("{i:06}callgate");
+    let len = token(0).len();
+    let fit = KEPT_BYTES / (len + KEPT_ENTRY);
+    for (tokens, again) in [(fit, 0), (fit + fit / 10, fit / 10)] {
+        let mut text: String = (0..tokens).map(|i| token(i) + ",").collect();
+        let whole = text.len();
+        text.push_str("\\t");
+        // The readings: as it is, and with the tab, which is a form with the
+        // tab and one without; and the first with `\\` read as `/`.
+        let forms = (whole + 2) * 2 + (whole + 1) + whole;
+        let [sources] = read_by(&paths, &text, [Pass::Source]);
+        let read = sources - forms;
+        assert_eq!(read % len, 0, "{tokens} tokens: {read} bytes");
+        // Three more forms hold each token.
+        assert_eq!(
+            read / len,
+            tokens + 3 * again,
+            "{tokens} tokens, {fit} kept"
+        );
+    }
 }

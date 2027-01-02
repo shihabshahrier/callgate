@@ -39,6 +39,12 @@
 //! separators with protected paths to p50 and p99 under 25 ms (#814); the
 //! other cases have no budget.
 //!
+//! The `source` cases do the same with source code of this repository
+//! (`callgate_testkit::source_text`), which holds that last component, a `%`
+//! and a `\`: 12 KiB of it, from a fixed copy, and as much as the other
+//! `large_` cases hold, from the files as they are, each also with the name changed by a letter (`_no_name`) (#822, criterion
+//! 3). They have no budget.
+//!
 //! `stopped_at_first` and `stopped_at_second` time a check up to each of its
 //! counts (`FIRST_COUNT` and `SECOND_COUNT`, #815) on the dearest text and
 //! setup of some 43,000 ([`dearest`]). Budget: p50 and p99 under 1 ms, what
@@ -55,6 +61,7 @@ use callgate_gate::{
 };
 use callgate_policy::labels::{Kind, LabelRule, LabelUse, Labels, Origin};
 use callgate_policy::{Caller, Policy, Rule, Verdict};
+use callgate_testkit::source_text;
 use criterion::{Criterion, SamplingMode, criterion_group, criterion_main};
 use serde_json::{Value, json};
 
@@ -234,10 +241,10 @@ impl Shape {
     /// The case's name.
     fn name(self) -> &'static str {
         match self {
-            Shape::LongWord => "long_word",
-            Shape::ShortWords => "short_words",
-            Shape::Separators => "separators",
-            Shape::Steps => "steps",
+            Shape::LongWord => "large_long_word",
+            Shape::ShortWords => "large_short_words",
+            Shape::Separators => "large_separators",
+            Shape::Steps => "large_steps",
         }
     }
 
@@ -294,13 +301,42 @@ impl Shape {
     }
 }
 
-/// The bench call's arguments with one more string, `text`, of `shape`,
-/// sized so the strings and keys hold [`LARGE_BYTES`].
-fn large_arguments(shape: Shape) -> Value {
-    let mut arguments = json!({"owner": "acme", "repo": "docs", "database": "dev", "text": ""});
-    let others = "ownerrepodatabasetext".len() + "acmedocsdev".len();
-    arguments["text"] = json!(shape.text(LARGE_BYTES - others));
-    arguments
+/// The bench call's arguments with one more string, `text`.
+fn arguments_with(text: String) -> Value {
+    json!({"owner": "acme", "repo": "docs", "database": "dev", "text": text})
+}
+
+/// The bytes of `text` with which the strings and keys of
+/// [`arguments_with`] hold [`LARGE_BYTES`].
+fn large_text() -> usize {
+    LARGE_BYTES - "ownerrepodatabasetext".len() - "acmedocsdev".len()
+}
+
+/// The smaller source text, in bytes: a file an agent writes whole (#822).
+const SOURCE_BYTES: usize = 12 << 10;
+
+/// Source code of this repository, with the protected directory's last
+/// component and without it, each at both sizes (#822): the smaller a fixed
+/// copy, the larger the files as they are.
+fn source_cases(paths: &ProtectedPaths) -> [(&'static str, String); 4] {
+    let small = source_text::pinned(SOURCE_BYTES);
+    let large = source_text::live(large_text());
+    let refused = paths.named_in(&json!(large)).is_some();
+    assert!(
+        !refused,
+        "the check refuses the text; {}",
+        source_text::LIVE_HELP
+    );
+    let (small_no_name, large_no_name) = (
+        source_text::without_the_name(&small),
+        source_text::without_the_name(&large),
+    );
+    [
+        ("source", small),
+        ("source_no_name", small_no_name),
+        ("large_source", large),
+        ("large_source_no_name", large_no_name),
+    ]
 }
 
 /// One check of `call` under `in_force`, timed. Its outcome is what
@@ -368,7 +404,7 @@ fn gate_check(c: &mut Criterion) {
         .zip(&dearest)
         .collect();
     let in_force_protected = InForce::of(policy()).protecting(paths.clone());
-    let in_force_presets_protected = InForce::of(policy_with_presets()).protecting(paths);
+    let in_force_presets_protected = InForce::of(policy_with_presets()).protecting(paths.clone());
     let call = Call::new(
         "server7.get_issue",
         json!({"owner": "acme", "repo": "docs", "database": "dev"}),
@@ -410,9 +446,11 @@ fn gate_check(c: &mut Criterion) {
         Shape::Steps,
     ]
     .into_iter()
-    .map(|shape| {
-        let call = Call::new("server7.get_issue", large_arguments(shape)).labels(labels());
-        (shape.name(), call)
+    .map(|shape| (shape.name(), shape.text(large_text())))
+    .chain(source_cases(&paths))
+    .map(|(name, text)| {
+        let call = Call::new("server7.get_issue", arguments_with(text)).labels(labels());
+        (name, call)
     })
     .collect();
     let in_force_plain = InForce::of(policy());
@@ -495,7 +533,7 @@ fn gate_check(c: &mut Criterion) {
         std::iter::once(("check_large".to_owned(), &in_force_plain, &large[0].1))
             .chain(large.iter().map(|(shape, call)| {
                 (
-                    format!("check_protected_large_{shape}"),
+                    format!("check_protected_{shape}"),
                     &in_force_protected,
                     call,
                 )

@@ -4,3 +4,6 @@ bench/suites/** linguist-vendored
 # THIRD-PARTY-NOTICES keeps its bytes on every platform: each artifact's copy
 # is compared with it byte for byte, and some texts in it have CRLF (#451).
 THIRD-PARTY-NOTICES -text
+
+# The source text the path check's rows count (#822) keeps its bytes too.
+crates/callgate-testkit/src/source_text/pinned.txt -text
