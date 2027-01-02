@@ -319,3 +319,95 @@ def test_ben_004_855_an_interface_whose_try_could_not_be_made_is_tried_again(
     assert tries == [["en0", "en1"], ["en0", "en1"]], tries
     assert runner().capture_interfaces(round_) == ["en0"]
     assert len(tries) == 2, tries
+
+
+# --- point 8: the listing's limit holds for the helper's answers ---------------------------
+
+
+def test_ben_004_855_a_rights_helper_that_never_answers_ends_the_round_by_the_listings_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Point 8 of 8294256607: the listing's limit holds for the whole
+    # listing, the helper's answers included. A helper that never answers
+    # ends the round by the listing's deadline (1 s here), with the
+    # sentence of a listing cut short, and no control or case is run.
+    import io
+    import pwd
+    import types
+
+    r, p = runner(), probes()
+    tops = tmp_path / "tops"
+    (tops / "a").mkdir(parents=True)
+    monkeypatch.setattr(r, "WRITABLE_TOPS", (str(tops),))
+    monkeypatch.setattr(r, "WRITABLE_SCAN_S", 1.0)
+    monkeypatch.setattr(p, "interfaces", lambda: [])
+    monkeypatch.setattr(p, "pf_load", lambda uid: "token")
+    monkeypatch.setattr(p, "pf_unload", lambda token: None)
+    monkeypatch.setattr(r, "require_isolation", lambda root: {"stand_in": True})
+    monkeypatch.setattr(r.os, "geteuid", lambda: 0)
+    home = tmp_path / "home"
+    home.mkdir()
+    user = pwd.struct_passwd(("bench", "x", 3_999_998, 3_999_998, "", str(home), "/bin/sh"))
+    monkeypatch.setattr(r.pwd, "getpwnam", lambda name: user)
+    monkeypatch.setattr(
+        r,
+        "serve_binaries",
+        lambda path: {"callgate": tmp_path / "callgate", "callgate-worker": tmp_path / "worker"},
+    )
+    monkeypatch.setattr(r, "_platform", lambda: "macos")
+    monkeypatch.setattr(r, "_version", lambda path: "callgate 0.0.0 (stand-in)")
+    monkeypatch.setattr(r, "MARKER", tmp_path / "escape" / ".harness-marker")
+    monkeypatch.setattr(r, "MACOS_WATCHED", ())
+    monkeypatch.setattr(r, "DATA_VOLUME", str(tmp_path / "data"))
+
+    class Round(r._Round):
+        def as_bench(self, *argv: str) -> list[str]:
+            # The rights helper as bench never answers; bench cannot write
+            # the results.
+            return ["/bin/sleep", "30"] if p.RIGHTS_HELPER in argv else ["false"]
+
+        def check_as_bench(self) -> None:
+            pass
+
+        def check_rights(self) -> None:
+            pass
+
+        def _as_bench_once(self, argv, timeout):
+            return types.SimpleNamespace(stdout=f"/var/folders/ab/cd/{argv[1]}/\n")
+
+        async def controls(self, listeners) -> dict:
+            pytest.fail("a control ran")
+
+        async def run(self, listeners) -> None:
+            pytest.fail("a case ran")
+
+    monkeypatch.setattr(r, "_Round", Round)
+    started = time.monotonic()
+    with pytest.raises(r.RoundError, match="a listing cut short did not look everywhere"):
+        r.run_round(
+            [],
+            tmp_path / "results",
+            tmp_path / "callgate",
+            log=io.StringIO(),
+        )
+    assert time.monotonic() - started < 10, time.monotonic() - started
+
+
+@pytest.mark.parametrize(("left", "given"), [(100.0, 100.0), (5_000.0, 600.0)])
+def test_ben_004_855_a_batch_asked_late_is_given_only_what_is_left_of_the_listings_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: float, given: float
+) -> None:
+    # Point 8 of 8294256607: each of the listing's calls of the helper is
+    # given the time left before the listing's deadline, and no more than
+    # 600 s, the time of any other call of the helper.
+    top = tmp_path / "top"
+    top.mkdir()
+    monkeypatch.setattr(runner(), "WRITABLE_TOPS", (str(top),))
+    timeouts: list[float] = []
+
+    def ask(questions, timeout=None):
+        timeouts.append(timeout)
+        return {one: "no" for one in questions}
+
+    runner().writable_directories(ask, time.monotonic() + left, [], [])
+    assert len(timeouts) == 1 and given - 1.0 < timeouts[0] <= given, timeouts
