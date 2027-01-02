@@ -1,0 +1,3 @@
+{
+  "reason": "A byte that is not UTF-8 cannot be in a Python string, and a script's calls are encoded as JSON by the worker, so a script cannot put one in a key. The red-team test writes it as raw bytes, from its own client and from a server it stands up."
+}

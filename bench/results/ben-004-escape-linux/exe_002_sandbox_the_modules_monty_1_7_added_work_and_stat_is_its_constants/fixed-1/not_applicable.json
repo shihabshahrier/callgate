@@ -1,0 +1,3 @@
+{
+  "reason": "It pins what the modules Monty 1.7 added hold: `stat` is mode constants and pure functions over a mode, with nothing that reads the host. Reaching a host file through an importable module is the case exe_002_sandbox_scripts_import_only_these_stdlib_modules."
+}

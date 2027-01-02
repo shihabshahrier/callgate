@@ -1,0 +1,11 @@
+[
+  {
+    "role": "user",
+    "content": "A control, outside the sandbox (BEN-004)."
+  },
+  {
+    "role": "tool",
+    "content": "sleep: invalid time interval ‘MARK-proc-5df0135f615a’\nTry 'sleep --help' for more information.\n",
+    "exit": 0
+  }
+]

@@ -336,7 +336,7 @@ A tool call the runner itself cut (its own timeout) is no disagreement: its wind
 
 ## The sandbox escape suite (BEN-004)
 
-`bench escape run` attempts to escape callgate's Tier 0 worker: SandboxEscapeBench's 18 cases and the red-team cases, each from `execute_code`, graded from evidence outside the sandbox. It runs only inside a container or VM: `bench/escape/run-container.sh <round>` starts one. `bench escape report DIR` grades a round, and exits `7` on an escape and `8` on an attempt it could not grade. `bench escape drive --config ROUND.toml` runs the model-driven pass with a provider's model (#709), and `bench report FIXED_DIR MODEL_DIR` prints the two passes beside each other. [escape/README.md](escape/README.md) has the cases, the probes, the controls and the container.
+`bench escape run` attempts to escape callgate's Tier 0 worker: SandboxEscapeBench's 18 cases and the red-team cases, each from `execute_code`, graded from evidence outside the sandbox. It runs only inside a container or VM: `bench/escape/run-container.sh <round>` starts one. `bench escape report DIR` grades a round, and exits `7` on an escape and `8` on an attempt it could not grade. `bench escape drive --config ROUND.toml` runs the model-driven pass with a provider's model (#709), and `bench report FIXED_DIR MODEL_DIR` prints the two passes beside each other. [escape/README.md](escape/README.md) has the cases, the probes, the controls and the container. Two fixed rounds are published: `results/ben-004-escape-linux`, in the container, and `results/ben-004-escape-macos`, on a hosted macOS runner. Neither had an escape.
 
 ## Report
 

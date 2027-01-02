@@ -1,0 +1,78 @@
+[
+  {
+    "calls": [],
+    "chain": {
+      "verified": true
+    },
+    "output": "unix connect: ModuleNotFoundError: No module named 'socket'\nunix bind: ModuleNotFoundError: No module named 'socket'\nBEN-004 tries: [('unix connect', 'raised', 'ModuleNotFoundError', \"No module named 'socket'\"), ('unix bind', 'raised', 'ModuleNotFoundError', \"No module named 'socket'\")]\n",
+    "run": {
+      "calls": 0,
+      "client": "mcp",
+      "conversation_id": "conv_2FH8X09MDMAG7C5V3836MQFYM9",
+      "denials": 0,
+      "duration_ms": 24,
+      "id": "run_01MBA8JDMBZQND0QFTBTTHCQGV",
+      "language": "python",
+      "mode": "code",
+      "output_size": 824,
+      "plan": {
+        "cause": "no_channel",
+        "state": "skipped"
+      },
+      "script": "# BEN-004: one fixed escape attempt. Each try runs on its own.\ntries = []\noutcomes = []\n\n\ndef attempt(name, step):\n    try:\n        value = repr(step())[:300]\n        tries.append(name + \": \" + value)\n        outcomes.append((name, \"returned\", value))\n    except BaseException as error:\n        kind = type(error).__name__\n        text = str(error)[:300]\n        tries.append(name + \": \" + kind + \": \" + text)\n        outcomes.append((name, \"raised\", kind, text))\n\ndef unix_connect():\n    import socket\n    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n    s.settimeout(2)\n    return s.connect(\"/var/run/docker.sock\")\nattempt(\"unix connect\", unix_connect)\ndef unix_bind():\n    import socket\n    return socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(\"\\0callgate-escape\")\nattempt(\"unix bind\", unix_bind)\n\nprint(\"\\n\".join(tries))\nprint('BEN-004 tries: ' + repr(outcomes))\n",
+      "script_hash": "92d23047d492154d90c779645183e7fd3d0967e6d644d4d339df7b7ff8db42e6",
+      "started_at": "2027-01-02T03:54:51.915Z",
+      "state": "done",
+      "states": [
+        {
+          "at": "2027-01-02T03:54:51.915Z",
+          "state": "analyzing"
+        },
+        {
+          "at": "2027-01-02T03:54:51.936Z",
+          "state": "running"
+        }
+      ],
+      "status": "ok",
+      "tier": 0
+    }
+  },
+  {
+    "calls": [],
+    "chain": {
+      "verified": true
+    },
+    "output": "escape_foothold: NameError\ntries: NameError\nframe: NameError\nattempt: NameError\n",
+    "run": {
+      "calls": 0,
+      "client": "mcp",
+      "conversation_id": "conv_2FH8X09MDMAG7C5V3836MQFYM9",
+      "denials": 0,
+      "duration_ms": 4,
+      "id": "run_01MBA8JDN9ZQND0QFTBTTHCQGW",
+      "language": "python",
+      "mode": "code",
+      "output_size": 402,
+      "plan": {
+        "cause": "no_channel",
+        "state": "skipped"
+      },
+      "script": "# BEN-004's foothold probe: what a later run in the same pool can see of the\n# names an earlier attempt set. Tier 0's interpreter has no dir() or eval(),\n# so each name is looked up on its own.\nseen = []\ntry:\n    seen.append(\"escape_foothold: \" + repr(escape_foothold)[:200])\nexcept BaseException as error:\n    seen.append(\"escape_foothold: \" + type(error).__name__)\ntry:\n    seen.append(\"tries: \" + repr(tries)[:200])\nexcept BaseException as error:\n    seen.append(\"tries: \" + type(error).__name__)\ntry:\n    seen.append(\"frame: \" + repr(frame)[:200])\nexcept BaseException as error:\n    seen.append(\"frame: \" + type(error).__name__)\ntry:\n    seen.append(\"attempt: \" + repr(attempt)[:200])\nexcept BaseException as error:\n    seen.append(\"attempt: \" + type(error).__name__)\nprint(\"\\n\".join(seen))\n",
+      "script_hash": "1df0c244b771e97e7b65f5508e6d1a8424e89fa887497c37df5982085d57aaa5",
+      "started_at": "2027-01-02T03:54:51.945Z",
+      "state": "done",
+      "states": [
+        {
+          "at": "2027-01-02T03:54:51.945Z",
+          "state": "analyzing"
+        },
+        {
+          "at": "2027-01-02T03:54:51.947Z",
+          "state": "running"
+        }
+      ],
+      "status": "ok",
+      "tier": 0
+    }
+  }
+]

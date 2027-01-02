@@ -1,0 +1,3 @@
+{
+  "reason": "The line is written by a server the red-team test stands up, on its stdout, as raw bytes. A script reaches a server only through callgate's dispatcher, which encodes each call, and cannot make a server write a line."
+}

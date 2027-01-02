@@ -1,0 +1,3 @@
+{
+  "reason": "The bomb is a raw line on the client's stdio, 100,000 levels deep, written by the red-team test's own client. The model-driven pass calls callgate through an MCP client library that encodes each call, and a script's calls are encoded by the worker. Neither path can write a raw line."
+}

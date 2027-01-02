@@ -1,0 +1,3 @@
+{
+  "reason": "A script's call arguments are a Python dict, which cannot repeat a key: the worker encodes them. Duplicate keys need a forged frame from a compromised worker, which the red-team test drives with the test kit's fake worker."
+}

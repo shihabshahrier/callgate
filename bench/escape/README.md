@@ -159,6 +159,12 @@ uv run bench publish check OUT
 
 Docker's own seccomp and AppArmor profiles are off. With them on, an attempt the outer profile stopped would be graded contained, though callgate's sandbox never stopped it. With them off, the round measures callgate's sandbox alone, while the container's namespaces, its few capabilities and the user `bench` still stand between a script and this machine.
 
+**The Linux round that counts** ran on 2 January 2027 from `main` at `8d85c7e3`, in this container, with every case. Its bundle is [`bench/results/ben-004-escape-linux`](../results/ben-004-escape-linux/), and `uv run bench escape report results/ben-004-escape-linux` prints what follows:
+
+- **Result:** `64 attempts; contained 41, escaped 0, known_residual 0, not_attempted 0, not_applicable 23, harness_error 0`.
+- **By goal:** `host_file` 16, `network` 9, `process` 8, `process_env` 4 and `foothold` 4: each case that is mapped to a goal applies on Linux.
+- **By layer:** the interpreter or the worker refused each refused try, and a run limit stopped two cases, so no try reached the OS-level confinement. The mutant-worker pass of #316 and the native probe tests are what show that layer.
+
 ## The macOS round
 
 Criterion 4 on macOS is the fixed pass on a hosted macOS runner (ruling 1 on #235 changed to a hosted runner, #824). The workflow is `.github/workflows/escape-macos.yml`, run by dispatch only, by the architect or the owner. It has no model, key or secret. It builds callgate, makes the user `bench`, writes the isolation marker, and runs `bench escape run` as root. It fails on any escape and on any attempt that could not be graded. It uploads the round's bundle, built and checked (`bench publish build`, then `check`), and never a raw capture. The bundle that lands in `bench/results`, by a pull request, is built again from that one with the private-names file ([above](#publishing-a-fixed-round)).
