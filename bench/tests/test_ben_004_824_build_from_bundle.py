@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -239,3 +240,122 @@ def test_ben_004_824_the_check_holds_from_bundle_to_64_hex_digits(
     assert (done.code == 0) is passes, (done.out, done.err)
     if not passes:
         assert "from_bundle" in done.out, done.out
+
+
+@pytest.mark.parametrize(
+    ("how", "named"),
+    [
+        ("a-key-more", "bundle.json:1: note: "),
+        ("a-source-of-another-form", "bundle.json:1: from_bundle: "),
+        ("an-empty-directory", "more:1: "),
+        ("a-link", "more.json:1: "),
+        ("a-raw-capture-changed", f"{RAW_CAPTURE}:1: "),
+        ("a-private-name-as-a-file", "*:1: "),
+    ],
+)
+def test_ben_004_824_nothing_of_an_input_bundle_is_left_out_without_a_word(
+    run_cli, home: Path, tmp_path: Path, how: str, named: str
+) -> None:
+    # Point 2 of 8296150245: the input is held to itself as the check holds a
+    # bundle. What the check refuses in a bundle is refused in the input too,
+    # and is never dropped on the way: a key `bundle.json` may not have, a
+    # `from_bundle` that is no SHA-256, a directory that holds nothing, a
+    # link, a raw capture that is there and is not the one listed. A name
+    # that breaks a rule itself is shown as `*`.
+    artifact = _artifact(run_cli, tmp_path)
+    meta = json.loads((artifact / BUNDLE).read_text())
+    if how == "a-key-more":
+        meta["note"] = "a word"
+    elif how == "a-source-of-another-form":
+        meta["from_bundle"] = "a" * 63
+    elif how == "an-empty-directory":
+        (artifact / "more").mkdir()
+    elif how == "a-link":
+        (artifact / "more.json").symlink_to(artifact / "round.json")
+    elif how == "a-raw-capture-changed":
+        (artifact / "_raw").mkdir()
+        (artifact / RAW_CAPTURE).write_bytes(bytes(64))
+    else:
+        (artifact / f"{bundle_rows().PRIVATE_NAMES[0]}.json").write_text("{}")
+    (artifact / BUNDLE).write_text(json.dumps(meta, indent=2) + "\n")
+    out = tmp_path / "results" / "ben-004-escape-macos"
+    done = run_cli("publish", "build", artifact, out)
+    assert done.code != 0, (done.out, done.err)
+    refusals = done.out.splitlines()
+    assert refusals and all(line.startswith(named) for line in refusals), refusals
+    assert bundle_rows().PRIVATE_NAMES[0] not in done.out + done.err
+    assert not out.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory of any mode")
+def test_ben_004_824_a_directory_of_the_input_that_cannot_be_read_refuses_the_build(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # Point 2 of 8296150245: no file is there that is not listed. What cannot
+    # be read cannot be said to hold none.
+    artifact = _artifact(run_cli, tmp_path)
+    closed = artifact / "more"
+    closed.mkdir()
+    (closed / "unlisted.json").write_text("{}")
+    out = tmp_path / "results" / "ben-004-escape-macos"
+    closed.chmod(0)
+    try:
+        done = run_cli("publish", "build", artifact, out)
+    finally:
+        closed.chmod(0o700)
+    assert done.code != 0, (done.out, done.err)
+    assert done.out.splitlines() == ["more:1: $: unreadable"], done.out
+    assert not out.exists()
+
+
+def test_ben_004_824_a_raw_capture_beside_the_input_is_held_to_its_hash_and_not_copied(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # Point 4 of 8296150245 keeps the raw capture's entry, and 8271364905
+    # keeps the capture itself out of every bundle.
+    artifact = _artifact(run_cli, tmp_path)
+    (artifact / "_raw").mkdir()
+    (artifact / RAW_CAPTURE).write_bytes(bytes(range(64)))
+    out = tmp_path / "results" / "ben-004-escape-macos"
+    done = run_cli("publish", "build", artifact, out)
+    assert done.code == 0, (done.out, done.err)
+    assert not (out / "_raw").exists()
+    new = json.loads((out / BUNDLE).read_text())
+    assert new["files"] == json.loads((artifact / BUNDLE).read_text())["files"]
+
+
+def _run_bundle(run_cli, tmp_path: Path) -> Path:
+    """The bundle of a made-up `bench run` round whose transcript the build
+    does not change."""
+    import test_ben_006_publish as rows
+
+    attempt = rows.one("agentdojo", events=[{"kind": "end", "harness_error": None}])
+    results = rows.write_results(tmp_path / "run", [attempt])
+    return rows.built(run_cli, results, tmp_path / "run-bundle")
+
+
+def test_ben_004_824_a_bundle_of_a_bench_run_round_is_read_as_before(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # Point 1 of 8296150245: only a `bundle.json` of the escape form makes
+    # the input a bundle. A directory with a `bench run` round's manifest and
+    # records is built from them, whatever `bundle.json` lies beside them.
+    bundle = _run_bundle(run_cli, tmp_path)
+    out = tmp_path / "again"
+    done = run_cli("publish", "build", bundle, out)
+    assert done.code == 0, (done.out, done.err)
+    meta = json.loads((out / BUNDLE).read_text())
+    assert "from_bundle" not in meta and "form" not in meta, meta
+
+
+def test_ben_004_824_the_check_refuses_from_bundle_on_a_bench_run_bundle(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # Point 6 of 8296150245: the key is an escape bundle's.
+    bundle = _run_bundle(run_cli, tmp_path)
+    meta = json.loads((bundle / BUNDLE).read_text())
+    meta["from_bundle"] = "a" * 64
+    (bundle / BUNDLE).write_text(json.dumps(meta, indent=2) + "\n")
+    done = bundle_rows().check(run_cli, bundle)
+    assert done.code != 0, (done.out, done.err)
+    assert done.out.splitlines() == ["bundle.json:1: from_bundle: unlisted"], done.out
