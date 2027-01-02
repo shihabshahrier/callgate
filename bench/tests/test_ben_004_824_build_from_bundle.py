@@ -359,3 +359,109 @@ def test_ben_004_824_the_check_refuses_from_bundle_on_a_bench_run_bundle(
     done = bundle_rows().check(run_cli, bundle)
     assert done.code != 0, (done.out, done.err)
     assert done.out.splitlines() == ["bundle.json:1: from_bundle: unlisted"], done.out
+
+
+COUNTS = {"cut": 0, "drop": 0, "results_prefix": 0, "decision": 0}
+TRANSFORMS_REFUSED = "bundle.json:1: transforms: schema"
+
+
+def _with_transforms(bundle: Path, value: object) -> None:
+    """Writes ``value`` as the `transforms` of ``bundle``'s `bundle.json`;
+    takes the key out when it is ``...``."""
+    meta = json.loads((bundle / BUNDLE).read_text())
+    del meta["transforms"]
+    if value is not ...:
+        meta["transforms"] = value
+    (bundle / BUNDLE).write_text(json.dumps(meta, indent=2) + "\n")
+
+
+@pytest.mark.parametrize("value", [..., {"cut": 0}], ids=["no-key", "counts-missing"])
+def test_ben_004_824_an_input_without_its_four_counts_is_refused_and_nothing_is_written(
+    run_cli, home: Path, tmp_path: Path, value: object
+) -> None:
+    # 8296734715, finding 1, as ruled in 8296909615: such an input was built,
+    # and the command then said that nothing passed.
+    artifact = _artifact(run_cli, tmp_path)
+    _with_transforms(artifact, value)
+    out = tmp_path / "results" / "ben-004-escape-macos"
+    done = run_cli("publish", "build", artifact, out)
+    assert done.code == 1, (done.out, done.err)
+    assert done.out.splitlines() == [TRANSFORMS_REFUSED], (done.out, done.err)
+    assert not out.parent.exists()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ...,
+        None,
+        [],
+        {name: count for name, count in COUNTS.items() if name != "decision"},
+        {**COUNTS, "more": 0},
+        {**COUNTS, "cut": -1},
+        {**COUNTS, "cut": True},
+        {**COUNTS, "cut": 1.0},
+        {**COUNTS, "cut": None},
+    ],
+    ids=[
+        "no-key",
+        "null",
+        "a-list",
+        "a-count-missing",
+        "a-count-more",
+        "below-0",
+        "a-boolean",
+        "a-fraction",
+        "a-null-count",
+    ],
+)
+@pytest.mark.parametrize("form", ["escape", "bench-run"])
+def test_ben_004_824_the_check_holds_transforms_to_its_four_counts(
+    run_cli, home: Path, tmp_path: Path, form: str, value: object
+) -> None:
+    # The rule of 8296909615, for every bundle: a table of exactly `cut`,
+    # `drop`, `results_prefix` and `decision`, each a whole number of 0 or
+    # more and no boolean.
+    bundle = (
+        _artifact(run_cli, tmp_path) if form == "escape" else _run_bundle(run_cli, tmp_path)
+    )
+    assert bundle_rows().check(run_cli, bundle).code == 0
+    _with_transforms(bundle, value)
+    done = bundle_rows().check(run_cli, bundle)
+    assert done.code == 1, (done.out, done.err)
+    assert TRANSFORMS_REFUSED in done.out.splitlines(), (done.out, done.err)
+
+
+def test_ben_004_824_keys_file_stays_as_the_round_had_it_where_there_is_a_keys_file(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # Point 4 of 8296150245: the machine that builds the bundle again may
+    # have a keys file; the round had none, and the record goes on saying so.
+    from callgate_bench.keys import keys_file
+
+    artifact = _artifact(run_cli, tmp_path)
+    keys = keys_file()
+    assert keys.is_relative_to(home), keys
+    keys.parent.mkdir(parents=True, exist_ok=True)
+    keys.write_text("MADE_UP_API_KEY=made-up-value-0123456789abcdef\n", encoding="utf-8")
+    keys.chmod(0o600)
+    out = tmp_path / "results" / "ben-004-escape-macos"
+    done = run_cli("publish", "build", artifact, out)
+    assert done.code == 0, (done.out, done.err)
+    assert "no keys file" not in done.err, done.err
+    assert json.loads((out / BUNDLE).read_text())["keys_file"] is False
+
+
+def test_ben_004_824_a_decisions_file_with_a_bundle_as_the_input_is_refused(
+    run_cli, home: Path, tmp_path: Path
+) -> None:
+    # A decision cuts a place of a `bench run` round's records; a bundle
+    # built again is kept byte for byte.
+    artifact = _artifact(run_cli, tmp_path)
+    decisions = tmp_path / "decisions.toml"
+    decisions.write_text("", encoding="utf-8")
+    out = tmp_path / "results" / "ben-004-escape-macos"
+    done = run_cli("publish", "build", "--decisions", decisions, artifact, out)
+    assert done.code == 1, (done.out, done.err)
+    assert "a decisions file is for a round of `bench run`, not a bundle" in done.err, done.err
+    assert not out.exists()
