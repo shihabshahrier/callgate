@@ -147,16 +147,24 @@ def test_ben_004_855_what_the_listing_could_not_ask_about_is_counted_and_named(
 
 
 @pytest.mark.parametrize(
-    "error",
+    ("error", "said"),
     [
-        lambda: runner().probes.ProbeError("the helper's answers are not one per question"),
-        lambda: subprocess.TimeoutExpired(["python"], 600),
-        lambda: OSError("no such file"),
+        (
+            lambda: runner().probes.ProbeError("the helper's answers are not one per question"),
+            "could not be asked",
+        ),
+        # A call that passes its time is the listing cut short (point 8 of
+        # 8294256607), as a deadline passed while root lists.
+        (
+            lambda: subprocess.TimeoutExpired(["python"], 600),
+            "a listing cut short did not look everywhere",
+        ),
+        (lambda: OSError("no such file"), "could not be asked"),
     ],
     ids=["probe-error", "time-limit", "os-error"],
 )
 def test_ben_004_855_rights_the_listing_cannot_ask_stop_the_round(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error, said: str
 ) -> None:
     # Reason: without the kernel's answers there is no listing; the round
     # stops before its first case, as at its other checks there.
@@ -165,7 +173,7 @@ def test_ben_004_855_rights_the_listing_cannot_ask_stop_the_round(
     def ask(questions, timeout=None):
         raise error()
 
-    with pytest.raises(runner().RoundError, match="could not be asked"):
+    with pytest.raises(runner().RoundError, match=said):
         runner().writable_directories(ask, time.monotonic() + 60, [], [])
 
 
