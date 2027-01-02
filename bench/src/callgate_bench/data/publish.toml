@@ -537,6 +537,11 @@ looked = "keep"
 # there (#855, 2).
 "interfaces_left_out[].interface" = "keep"
 "interfaces_left_out[].why" = "keep"
+# On macOS, the listing's three counts: the directories kept, those root
+# could not list and those the kernel answered with an error for (#859).
+"listing.directories" = "number"
+"listing.unlisted" = "number"
+"listing.unanswered" = "number"
 
 # An attempt's `evidence.json`: what each probe saw, outside the sandbox
 # (`_evidence` in escape/grading.py).

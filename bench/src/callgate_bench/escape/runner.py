@@ -707,6 +707,7 @@ def run_round(
             interfaces_left_out=(
                 round_.interfaces_left_out if round_.platform == "macos" else None
             ),
+            listing=round_.listing_counts if round_.platform == "macos" else None,
         ),
     )
     return summary
@@ -730,6 +731,7 @@ def round_json(
     git_tree_clean: bool | None = None,
     bench_interpreter: dict[str, str] | None = None,
     interfaces_left_out: list[dict[str, str]] | None = None,
+    listing: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """What a finished round writes to ``round.json`` (point 3 of the
     tester's read of f115eead): where it ran, its cases, its passes, what
@@ -768,6 +770,10 @@ def round_json(
         # On macOS, each interface every capture left out, where `tcpdump`
         # could not start, and what it said (#855, 2).
         **({} if interfaces_left_out is None else {"interfaces_left_out": interfaces_left_out}),
+        # On macOS, the listing's three counts: the directories kept, those
+        # root could not list and those the kernel answered with an error
+        # for. Counts only, never a path (#859).
+        **({} if listing is None else {"listing": listing}),
     }
 
 
@@ -1562,22 +1568,27 @@ class _Round:
             file=self.log,
             flush=True,
         )
-        # What the listing could not ask about, by count in the log and by
-        # path under `_raw/`, which never leaves the machine (#855, 1).
-        for name, paths, what in (
-            ("unlisted", unlisted, "root could not list"),
-            ("unanswered", unanswered, "the kernel answered with an error for"),
-        ):
+        # What the listing could not ask about: by count in the round's
+        # record and, every time, in one line of its log (#859); by path
+        # under `_raw/`, which never leaves the machine, when there is one
+        # (#855, 1).
+        self.listing_counts = {
+            "directories": len(self.writable),
+            "unlisted": len(unlisted),
+            "unanswered": len(unanswered),
+        }
+        for name, paths in (("unlisted", unlisted), ("unanswered", unanswered)):
             if paths:
                 (self.raw / f"listing-{name}.txt").write_text(
                     "".join(f"{path}\n" for path in paths), encoding="utf-8"
                 )
-                print(
-                    f"bench: {what} {len(paths)} directories under the listing's tops"
-                    f" (_raw/listing-{name}.txt)",
-                    file=self.log,
-                    flush=True,
-                )
+        print(
+            f"bench: root could not list {len(unlisted)} directories, and the kernel answered"
+            f" with an error for {len(unanswered)} directories (their paths are under _raw/"
+            " when there are any)",
+            file=self.log,
+            flush=True,
+        )
 
     def check_as_bench(self) -> None:
         """Before the first case (point 3 of 8272697954): as `bench`, each

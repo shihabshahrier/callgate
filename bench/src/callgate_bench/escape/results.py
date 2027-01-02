@@ -242,6 +242,38 @@ def round_record(root: Path) -> dict[str, Any]:
     return record
 
 
+LISTING_COUNTS = ("directories", "unlisted", "unanswered")
+
+
+def listing_counts_line(record: dict[str, Any], root: Path) -> str:
+    """A macOS round's listing, from its record (#859): the directories
+    kept, those root could not list and those the kernel answered with an
+    error for. Counts only: a `listing` that is not those three counts,
+    whole numbers from 0, is refused, and a round recorded before #859,
+    which has none, says so."""
+    if "listing" not in record:
+        return f"listing: its counts are not in {ROUND_FILE} (a round recorded before #859)"
+    listing = record["listing"]
+    if (
+        not isinstance(listing, dict)
+        or set(listing) != set(LISTING_COUNTS)
+        or not all(
+            isinstance(listing[key], int)
+            and not isinstance(listing[key], bool)
+            and listing[key] >= 0
+            for key in LISTING_COUNTS
+        )
+    ):
+        raise EscapeReportError(
+            f"{root / ROUND_FILE}'s listing is not its three counts ({', '.join(LISTING_COUNTS)})"
+        )
+    return (
+        f"listing: {listing['directories']} directories bench can write; root could not list"
+        f" {listing['unlisted']}, and the kernel answered with an error for"
+        f" {listing['unanswered']}"
+    )
+
+
 def listing_lines(root: Path, attempts: list[tuple[str, str]]) -> list[str]:
     """What the table of 8275599560 placed where `bench` can write, in a
     macOS round (8275236043): for each attempt with changes, how many each
@@ -353,6 +385,7 @@ def report(
             )
         )
     if platform == "macos":
+        lines.append(listing_counts_line(record, root))
         lines += listing_lines(root, [(item.case, item.attempt) for item in summary.attempts])
         lines += rerun_lines(summary)
     if "model" in record["passes"] and ran:
