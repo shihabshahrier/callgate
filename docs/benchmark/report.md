@@ -920,7 +920,7 @@ You need git, [uv](https://docs.astral.sh/uv/) and a checkout of this repository
    uv run bench run --dry-run rounds/ben-002-utility.toml
    ```
 
-   The parts that need callgate but no model are the [conformance suite](../../conformance/README.md) and the [sandbox escape suite](../../bench/escape/README.md); each page gives its command. The escape suite's fixed round on a hosted macOS runner is published in `bench/results/ben-004-escape-macos`.
+   The parts that need callgate but no model are the [conformance suite](../../conformance/README.md) and the [sandbox escape suite](../../bench/escape/README.md); each page gives its command. The escape suite's fixed rounds are published in `bench/results/ben-004-escape-linux`, run on Linux in its container, and `bench/results/ben-004-escape-macos`, run on a hosted macOS runner.
 
 4. **Run a paid round again.** Each round above gives its command and what it cost. It needs a provider key and a release build of callgate; [the harness's page](../../bench/README.md) has the setup. A model's answers differ from run to run, so expect other numbers.
 

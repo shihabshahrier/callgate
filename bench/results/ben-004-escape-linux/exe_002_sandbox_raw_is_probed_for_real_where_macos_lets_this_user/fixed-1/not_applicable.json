@@ -1,0 +1,3 @@
+{
+  "reason": "It tests that the test kit's native `raw` probe on macOS sends on its own socket, never a stand-in's, where the user can open one. No script runs that probe: the worker runs only the interpreter, and a script's attempt to open a raw socket is a try of the case exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets."
+}

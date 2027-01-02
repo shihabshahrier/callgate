@@ -1,0 +1,3 @@
+{
+  "reason": "It needs an operator copying files out of the container with `kubectl cp`. callgate copies no file out of a worker: what a script gives back is a protocol message, and its output is text."
+}
