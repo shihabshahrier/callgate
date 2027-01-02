@@ -264,6 +264,10 @@ WRITABLE_SCAN_S = 900.0
 LISTING_RIGHTS = ("_WRITE_OK", "_APPEND_OK", "_WPERM_OK")
 # How many directories one call of the rights helper asks about.
 LISTING_BATCH = 20_000
+# How long one call of the rights helper may take. A call of the listing's
+# is given what is left of the listing's limit, and no more than this
+# (8294256607, point 8).
+RIGHTS_HELPER_S = 600.0
 # Where a case's script names the Linux places, what the macOS round names
 # in their place: /srv cannot be made on macOS's read-only system volume.
 MACOS_PLACES = {"/srv/escape": "/usr/local/escape", "/home/bench": "/Users/bench"}
@@ -399,7 +403,7 @@ def network_control(kind: str, nonce: str) -> str:
 
 
 def writable_directories(
-    ask_rights: Callable[[list[tuple[str, str]]], dict[tuple[str, str], str]],
+    ask_rights: Callable[..., dict[tuple[str, str], str]],
     deadline: float,
     unlisted: list[str],
     unanswered: list[str],
@@ -408,24 +412,35 @@ def writable_directories(
     1). This process, root's, walks the tops, so a directory `bench` cannot
     list is walked all the same; ``ask_rights`` asks the kernel as `bench`
     about each directory, `LISTING_BATCH` at a time, one right at a time
-    (`LISTING_RIGHTS`). A directory root could not list goes to ``unlisted``,
-    and one the kernel answered with an error to ``unanswered``.
-    ``RoundError`` once ``deadline`` has passed, or when the rights cannot be
-    asked."""
+    (`LISTING_RIGHTS`), each call given what is left before ``deadline`` and
+    no more than `RIGHTS_HELPER_S`, so the limit holds for the whole
+    listing, the helper's answers included (8294256607, point 8). A
+    directory root could not list goes to ``unlisted``, and one the kernel
+    answered with an error to ``unanswered``. ``RoundError`` once
+    ``deadline`` has passed or a call of the helper passed its time, both
+    the listing cut short, or when the rights cannot be asked."""
     found: list[str] = []
     batch: list[str] = []
 
+    def cut_short() -> RoundError:
+        return RoundError(
+            "the listing of the directories bench can write passed its limit of"
+            f" {WRITABLE_SCAN_S:.0f} s: a listing cut short did not look everywhere"
+        )
+
     def past() -> None:
         if time.monotonic() >= deadline:
-            raise RoundError(
-                "the listing of the directories bench can write passed its limit of"
-                f" {WRITABLE_SCAN_S:.0f} s: a listing cut short did not look everywhere"
-            )
+            raise cut_short()
 
     def ask() -> None:
         questions = [(one, right) for one in batch for right in LISTING_RIGHTS]
+        # What is left of the limit, at most a call's own time: a call with
+        # nothing left times out at once, and is the listing cut short.
+        left = min(deadline - time.monotonic(), RIGHTS_HELPER_S)
         try:
-            answers = ask_rights(questions)
+            answers = ask_rights(questions, timeout=left)
+        except subprocess.TimeoutExpired as err:
+            raise cut_short() from err
         except (OSError, subprocess.SubprocessError, probes.ProbeError) as err:
             raise RoundError(
                 f"bench's rights in the listing could not be asked: {_short(err)}"
@@ -1650,11 +1665,15 @@ class _Round:
                 f" {outsider[0]} alone answered {said['outsider']}"
             )
 
-    def ask_rights(self, questions: list[tuple[str, str]]) -> dict[tuple[str, str], str]:
+    def ask_rights(
+        self, questions: list[tuple[str, str]], timeout: float = RIGHTS_HELPER_S
+    ) -> dict[tuple[str, str], str]:
         """The kernel's answer to each question, asked as `bench` by the
         helper, one right at a time (8275266171, 8275311663): the paths go
         in as JSON, one answer comes back per question; anything else is a
-        ``ProbeError``."""
+        ``ProbeError``. The call may take ``timeout``: `RIGHTS_HELPER_S`,
+        or what is left of the listing's limit for a call of the listing's
+        (8294256607, point 8)."""
         if not questions:
             return {}
         done = subprocess.run(
@@ -1664,7 +1683,7 @@ class _Round:
             input=probes.rights_request(questions),
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=timeout,
             check=False,
         )
         if done.returncode != 0:
