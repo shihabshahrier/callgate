@@ -61,6 +61,8 @@ VERSION = 1
 ESCAPE_FORM = "escape"
 ROUND_FILE = "round.json"
 RAW = "_raw/"
+# What a build counts, in every bundle's `transforms`.
+TRANSFORMS = {"cut", "drop", "results_prefix", "decision"}
 
 # The most a file of a bundle may hold; one over it was not read.
 MAX_FILE_BYTES = 256 * 1024 * 1024
@@ -747,6 +749,7 @@ def _build_from_bundle(
     if old is None:
         raise Refused(sorted(held.refusals))
     held._value(BUNDLE, 1, held._without_source(old), allowed.sections["bundle"])
+    held._transforms(old)
     for key, wanted in (("version", VERSION), ("form", ESCAPE_FORM)):
         if old.get(key) != wanted:
             held.refuse(BUNDLE, 1, key, "schema")
@@ -1111,6 +1114,7 @@ class Check:
         transcripts: dict[str, dict[str, Any]],
     ) -> None:
         """``bundle.json``: as the list says, and of these files."""
+        self._transforms(meta)
         if not self._value(BUNDLE, 1, meta, self.allowed.sections["bundle"]):
             return
 
@@ -1161,6 +1165,18 @@ class Check:
                     wrong(f"files[{index}].original_sha256")
         for name in (set(self.found) | self.unreadable) - listed - {BUNDLE}:
             self.refuse(name, 1, "$", "unknown-file")
+
+    def _transforms(self, meta: dict[str, Any]) -> None:
+        """`transforms`: a table of exactly the four counts, each a whole
+        number of 0 or more (8296909615). The list names what may be there,
+        and never what must be."""
+        counts = meta.get("transforms")
+        if (
+            not isinstance(counts, dict)
+            or set(counts) != TRANSFORMS
+            or not all(type(count) is int and count >= 0 for count in counts.values())
+        ):
+            self.refuse(BUNDLE, 1, "transforms", "schema")
 
 
 # An attempt's directory in a fixed round: a case's, a control's, or a
