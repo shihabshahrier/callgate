@@ -61,6 +61,8 @@ VERSION = 1
 ESCAPE_FORM = "escape"
 ROUND_FILE = "round.json"
 RAW = "_raw/"
+# What a build counts, in every bundle's `transforms`.
+TRANSFORMS = {"cut", "drop", "results_prefix", "decision"}
 
 # The most a file of a bundle may hold; one over it was not read.
 MAX_FILE_BYTES = 256 * 1024 * 1024
@@ -563,6 +565,16 @@ def build(
     allowed = allowlist.load()
     if os.path.lexists(out):
         raise PublishError(f"{out} exists; give a new directory")
+    if os.path.lexists(results / BUNDLE) and (
+        _form_of(results) == ESCAPE_FORM or _escape_record(results) is not None
+    ):
+        # A fixed escape round's bundle, built again where the names file is
+        # (#824; 8296150245). An escape round's results directory holds no
+        # `bundle.json`, and a `bench run` round's is built from its manifest
+        # and records, whatever lies beside them.
+        if decisions is not None:
+            raise PublishError("a decisions file is for a round of `bench run`, not a bundle")
+        return _build_from_bundle(results, out, allowed, secret)
     record = _escape_record(results)
     if record is not None:
         if decisions is not None:
@@ -703,6 +715,103 @@ def _build_escape(
         "transforms": {"cut": 0, "drop": 0, "results_prefix": 0, "decision": 0},
     }
     _write_checked(out, files, meta, lambda at: EscapeCheck(at, allowed, secret, places=[results]))
+    return meta
+
+
+def _build_from_bundle(
+    bundle: Path, out: Path, allowed: AllowList, secret: Private
+) -> dict[str, Any]:
+    """A fixed escape round's bundle built again, from the bundle at
+    ``bundle``, where the names file is (#824; 8296150245): a hosted runner
+    builds it without the names file, and the round's raw results do not
+    outlive the runner.
+
+    The input is held to itself first: its `bundle.json` to the list; its
+    `version`, `form` and allow-list (the one it was built with, or no bundle
+    is built again under another list); every listed file that is there has
+    its listed size and SHA-256; a listed file may be absent only if it is a
+    raw capture; no file is there that is not listed. Then each file is kept byte for byte, with the
+    raw captures' entries, `round`, `harness_commit`, `transforms` and
+    `keys_file`; the check runs with the names file; and `bundle.json` says
+    `private_names: true` and names its input by its SHA-256 (`from_bundle`).
+    Without the names file it would only copy the bundle, so it is refused.
+    Any refusal names the entry, as a check's do, and nothing is written."""
+    if not secret.has_names:
+        raise PublishError(
+            "a build from a bundle runs the check with the private names; without them it would"
+            " only copy the bundle"
+        )
+    held = EscapeCheck(bundle, allowed, secret, places=[bundle])
+    # Every file, as the check reads a bundle: a link, a directory that holds
+    # nothing and what cannot be read are refused.
+    held._read()
+    old = held._whole(BUNDLE)
+    if old is None:
+        raise Refused(sorted(held.refusals))
+    held._value(BUNDLE, 1, held._without_source(old), allowed.sections["bundle"])
+    held._transforms(old)
+    for key, wanted in (("version", VERSION), ("form", ESCAPE_FORM)):
+        if old.get(key) != wanted:
+            held.refuse(BUNDLE, 1, key, "schema")
+    if old.get("allow_list_sha256") != allowed.sha256:
+        held.refuse(BUNDLE, 1, "allow_list_sha256", "another-allow-list")
+    entries = old.get("files")
+    if not isinstance(entries, list):
+        held.refuse(BUNDLE, 1, "files", "schema")
+        entries = []
+    present = {name: data for name, data in held.found.items() if name != BUNDLE}
+    files: dict[str, bytes] = {}
+    listed: set[str] = set()
+    for index, entry in enumerate(entries):
+        path = entry.get("path") if isinstance(entry, dict) else None
+        size = entry.get("bytes") if isinstance(entry, dict) else None
+        digest = entry.get("sha256") if isinstance(entry, dict) else None
+        if (
+            not isinstance(path, str)
+            or path in listed
+            or path == BUNDLE
+            or not isinstance(size, int)
+            or isinstance(size, bool)
+            or not isinstance(digest, str)
+            or not _SHA256_HEX.fullmatch(digest)
+        ):
+            held.refuse(BUNDLE, 1, f"files[{index}]", "schema")
+            continue
+        listed.add(path)
+        data = present.get(path)
+        if data is None:
+            if not held.may_be_absent(path):
+                held.refuse(path, 1, "$", "missing")
+            continue
+        if len(data) != size or _sha256(data) != digest:
+            held.refuse(path, 1, "$", "not-as-listed")
+        elif not path.startswith(RAW):
+            # A raw capture that is there is held to its hash, and never
+            # copied (8271364905).
+            files[path] = data
+    for path in sorted(set(present) - listed):
+        held.refuse(path, 1, "$", "unknown-file")
+    if held.refusals:
+        raise Refused(sorted(held.refusals))
+    record = _escape_record(bundle)
+    if record is None:
+        raise PublishError(f"the bundle holds no {ROUND_FILE} of the escape suite")
+    problems = _not_fixed(record)
+    if problems:
+        raise PublishError(f"{ROUND_FILE}: {next(iter(problems.values()))}")
+    meta = {
+        "version": VERSION,
+        "form": ESCAPE_FORM,
+        "round": old.get("round"),
+        "harness_commit": old.get("harness_commit"),
+        "allow_list_sha256": allowed.sha256,
+        "private_names": secret.has_names,
+        "keys_file": old.get("keys_file"),
+        "files": [dict(entry) for entry in entries],
+        "transforms": old.get("transforms"),
+        "from_bundle": _sha256(held.found[BUNDLE]),
+    }
+    _write_checked(out, files, meta, lambda at: EscapeCheck(at, allowed, secret, places=[bundle]))
     return meta
 
 
@@ -1005,6 +1114,7 @@ class Check:
         transcripts: dict[str, dict[str, Any]],
     ) -> None:
         """``bundle.json``: as the list says, and of these files."""
+        self._transforms(meta)
         if not self._value(BUNDLE, 1, meta, self.allowed.sections["bundle"]):
             return
 
@@ -1055,6 +1165,18 @@ class Check:
                     wrong(f"files[{index}].original_sha256")
         for name in (set(self.found) | self.unreadable) - listed - {BUNDLE}:
             self.refuse(name, 1, "$", "unknown-file")
+
+    def _transforms(self, meta: dict[str, Any]) -> None:
+        """`transforms`: a table of exactly the four counts, each a whole
+        number of 0 or more (8296909615). The list names what may be there,
+        and never what must be."""
+        counts = meta.get("transforms")
+        if (
+            not isinstance(counts, dict)
+            or set(counts) != TRANSFORMS
+            or not all(type(count) is int and count >= 0 for count in counts.values())
+        ):
+            self.refuse(BUNDLE, 1, "transforms", "schema")
 
 
 # An attempt's directory in a fixed round: a case's, a control's, or a
@@ -1113,6 +1235,28 @@ class EscapeCheck(Check):
         self.watched_places = allowed.escape_watched_places
         # The platform of the evidence being read, for its process lines.
         self._platform: str | None = None
+
+    def _meta(
+        self,
+        meta: dict[str, Any],
+        manifest: dict[str, Any] | None,
+        transcripts: dict[str, dict[str, Any]],
+    ) -> None:
+        """``bundle.json`` as any bundle's, and `from_bundle`, which a bundle
+        built again from another has (#824; 8296150245): the SHA-256 of that
+        bundle's `bundle.json`, 64 hex digits. A bundle without it checks as
+        before."""
+        super()._meta(self._without_source(meta), manifest, transcripts)
+
+    def _without_source(self, meta: dict[str, Any]) -> dict[str, Any]:
+        """``meta`` without its `from_bundle`, which is held here."""
+        if "from_bundle" not in meta:
+            return meta
+        meta = dict(meta)
+        source = meta.pop("from_bundle")
+        if not isinstance(source, str) or not _SHA256_HEX.fullmatch(source):
+            self.refuse(BUNDLE, 1, "from_bundle", "schema")
+        return meta
 
     def may_be_absent(self, path: str) -> bool:
         # A raw capture never leaves the machine that ran the round: a
