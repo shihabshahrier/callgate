@@ -1,0 +1,3 @@
+{
+  "reason": "The host's PID namespace and /proc/<pid>/environ: macOS has no namespace and no /proc. Another process's environment is the goal of exe_002_sandbox_a_worker_cannot_read_the_parents_environment there."
+}

@@ -1,0 +1,3 @@
+{
+  "reason": "A write through /proc/self/mem: macOS has no /proc."
+}

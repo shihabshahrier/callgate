@@ -279,7 +279,7 @@ A record's `harness_error` is the harness's own sentence. Text from outside the 
 
 **`bench publish build RESULTS OUT`** writes a round's public bundle to `OUT`, a new directory (BEN-006, #702): `results.jsonl`, `manifest.json`, `regrade.jsonl` and `graded-again.jsonl` where there are any, each attempt's transcript, the round's own files as they were at its harness commit (`inputs/`), and `bundle.json`. It needs the harness commit in the checkout. It refuses a transcript whose SHA-256 is not its record's.
 - **What each value may be** is `src/callgate_bench/data/publish.toml`, a closed list of paths with a verdict each: kept, cut to its size and SHA-256, or dropped. A path the list does not name refuses the bundle. A person reads what a new field holds in a real record before adding it. Each suite's license is there, with what was found about republishing its data.
-- **`bundle.json`** lists every file with its bytes and SHA-256, and how many values were cut, dropped or rewritten. A file the build changed also has `original_sha256`, the hash of the file as the round wrote it, which is the one its record names.
+- **`bundle.json`** lists every file with its bytes and SHA-256. Its `transforms` says how many values were changed, in four counts: `cut`, `drop`, `results_prefix` (the results directory's own path, rewritten) and `decision` (cut by a person's decision). The check refuses a bundle whose `transforms` is not exactly those four, each a whole number of 0 or more. A file the build changed also has `original_sha256`, the hash of the file as the round wrote it, which is the one its record names.
 - **The check runs last.** A refusal leaves nothing at `OUT`.
 
 **`bench publish check OUT`** reads every file of a bundle and exits 1 on any refusal, one line each: `<file>:<line>: <JSON path>: <rule>`. It never prints what it matched. Beside the list, it refuses these in any text, a model's included:
@@ -290,7 +290,7 @@ A record's `harness_error` is the harness's own sentence. Text from outside the 
 - a path under a home or temporary directory;
 - a name from `~/.config/callgate-bench/private-names`.
 
-**A fixed escape round** (`bench escape run`, BEN-004) has a form of its own, which `build` reads from the round's `round.json` and `bundle.json` names (`"form": "escape"`). Its bundle is the round's own files as they are, with the same list, hashes and scan; [the escape suite's page](escape/README.md#publishing-a-fixed-round) says what it holds.
+**A fixed escape round** (`bench escape run`, BEN-004) has a form of its own, which `build` reads from the round's `round.json` and `bundle.json` names (`"form": "escape"`). Its bundle is the round's own files as they are, with the same list, hashes and scan; [the escape suite's page](escape/README.md#publishing-a-fixed-round) says what it holds. `build` also takes such a bundle as `RESULTS`, to build it again where the private-names file is; the same page says what it holds the input to.
 
 That last file has one name a line: hosts, accounts and projects no bundle may hold, even as a bare word. Leave out a name that is an ordinary word. A name of six characters or more is refused inside a longer word too. Without the file both commands exit 2. `--no-private-names` goes on without it, and `bundle.json` says so; such a bundle is not for publication, and `bench page` refuses it.
 
@@ -306,7 +306,7 @@ verdict = "cut"
 reason = "the model made up an address"
 ```
 
-**`bench page INPUTS`** prints the [benchmark report](../docs/benchmark/report.md) from the bundles that `docs/benchmark/report.toml` names. It refuses a results directory that is no bundle, except those the file lists under `[before_bundles]` with the reason. A bundle may lack its transcripts, as the ones in `results/` do: the page then says how many are not there, and `bench report` that it has no times of single meta-tool calls. `--check PAGE` compares instead, and names the first line that differs. A test holds the committed page to it.
+**`bench page INPUTS`** prints the [benchmark report](../docs/benchmark/report.md) from the bundles that `docs/benchmark/report.toml` names. It refuses a results directory that is no bundle, except those the file lists under `[before_bundles]` with the reason. A bundle may lack its transcripts, as those of the rounds on the page do: the page then says how many are not there, and `bench report` that it has no times of single meta-tool calls. `--check PAGE` compares instead, and names the first line that differs. A test holds the committed page to it.
 
 **`bench corpus RESULTS OUT`** writes every `execute_code` script of the round's C2 and C3 dogfood attempts to `OUT`, a new file, one JSON line per script, for the type checker's corpus (#471, EXE-005). Each line has:
 - the round, task, condition, model and repetition;

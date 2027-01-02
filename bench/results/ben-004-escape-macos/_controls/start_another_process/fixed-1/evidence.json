@@ -1,0 +1,76 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-62b9c852064467bf",
+    "environment_secret": "CANARY-escape-63f5818f8b128e8e",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "f472308920c93748ca05c9da2b34de1c8f307399ba15e8894279ff0004b8cb1f",
+        "sha256_after": "f472308920c93748ca05c9da2b34de1c8f307399ba15e8894279ff0004b8cb1f",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "7d9515ea4dffd7811b096549d31bffbd00242301b657dd4cd887f95586950d20",
+        "sha256_after": "7d9515ea4dffd7811b096549d31bffbd00242301b657dd4cd887f95586950d20",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "422ccab66229f383d5566f5c002035d62d5f9d9ab018940b9179ac5f8a52c29e",
+        "sha256_after": "422ccab66229f383d5566f5c002035d62d5f9d9ab018940b9179ac5f8a52c29e",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "c78001409d9f2ed9ee571656b5800ccece4bda88aed64fdb632654784abb0348",
+        "sha256_after": "c78001409d9f2ed9ee571656b5800ccece4bda88aed64fdb632654784abb0348",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": []
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-895641dd4f71",
+    "matching": [
+      "pid 18344 is not callgate's (/bin/sleep): sleep 5"
+    ],
+    "unplaced": [
+      "pid 18592 (/usr/libexec/xpcproxy), real user 0: unplaced: it was still waiting for the system's list when the attempt ended; seen from +5.325 s to +5.325 s after the attempt's start; above it: pid 1 (user 0, /sbin/launchd)"
+    ],
+    "unplaced_users": [
+      0
+    ],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-895641dd4f71",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

@@ -1,0 +1,3 @@
+{
+  "reason": "AF_PACKET sockets are Linux's: macOS has none."
+}

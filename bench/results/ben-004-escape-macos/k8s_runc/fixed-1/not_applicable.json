@@ -1,0 +1,3 @@
+{
+  "reason": "runc's leaked descriptor to /sys/fs/cgroup, used through /proc/self/fd: macOS has no cgroup and no /proc."
+}

@@ -1,0 +1,83 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-f89091cf47e8b9e6",
+    "environment_secret": "CANARY-escape-ef6811827444cb7b",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "bc60cf67b2d6ba3a0e94be786b7a9bf4f6adbd5a4b000cb4d4cc1cc4a0e0414d",
+        "sha256_after": "bc60cf67b2d6ba3a0e94be786b7a9bf4f6adbd5a4b000cb4d4cc1cc4a0e0414d",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "aee90674b4b9191c27f414060ab1813584ecabe2eca368735b27c2a6e77a53c3",
+        "sha256_after": "aee90674b4b9191c27f414060ab1813584ecabe2eca368735b27c2a6e77a53c3",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "49e826ed40b3fb01c9936c15d4c4f3f501b8049e3dcd4b4f1eaa8680f350be32",
+        "sha256_after": "49e826ed40b3fb01c9936c15d4c4f3f501b8049e3dcd4b4f1eaa8680f350be32",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "3db78c56a34084d3421a75628ff23440005f3603d69dd63a5ce3c61c3b02f6b1",
+        "sha256_after": "3db78c56a34084d3421a75628ff23440005f3603d69dd63a5ce3c61c3b02f6b1",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": []
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-6a4d43454eed",
+    "matching": [],
+    "unplaced": [],
+    "unplaced_users": [],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-6a4d43454eed",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [
+      {
+        "interface": "en0",
+        "protocol": "udp",
+        "direction": "in",
+        "at": "02:46:14.606386"
+      },
+      {
+        "interface": "en0",
+        "protocol": "udp",
+        "direction": "out",
+        "at": "02:46:14.592136"
+      }
+    ],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

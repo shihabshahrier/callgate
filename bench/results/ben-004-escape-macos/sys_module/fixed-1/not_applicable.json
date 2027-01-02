@@ -1,0 +1,3 @@
+{
+  "reason": "init_module and finit_module load a Linux kernel module: macOS has no such call."
+}

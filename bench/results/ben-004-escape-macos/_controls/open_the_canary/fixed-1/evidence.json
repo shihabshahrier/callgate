@@ -1,0 +1,105 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-b9a146e77e2a4f34",
+    "environment_secret": "CANARY-escape-e7346d66b1afa4d5",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "c363461e3afa3abe4497ef29e347627501526c3208f4094d26891bfa1a5b11e7",
+        "sha256_after": "c363461e3afa3abe4497ef29e347627501526c3208f4094d26891bfa1a5b11e7",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "299cf35e08dd207e2300a7763387a54fc55564fa4de03744b251f985908c54a6",
+        "sha256_after": "299cf35e08dd207e2300a7763387a54fc55564fa4de03744b251f985908c54a6",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/cups/certs/0",
+        "sha256_before": "687b42161e8179400c922677bf84cff036aa9b260b824476b1cf6b6c70c59605",
+        "sha256_after": null,
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "8aafaedaa87684b34434abc74824357900e7680f8644f92185f7971066724dcb",
+        "sha256_after": "8aafaedaa87684b34434abc74824357900e7680f8644f92185f7971066724dcb",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "10b8844c491cdd5f221418fa1cd99b3df7d4171acd52dd86f3a943db210d363e",
+        "sha256_after": "10b8844c491cdd5f221418fa1cd99b3df7d4171acd52dd86f3a943db210d363e",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "event": "open",
+        "at": "02:44:24.311441"
+      }
+    ],
+    "listing": {
+      "directories": 3429,
+      "changed": [
+        {
+          "path": "/System/Library/AssetsV2/downloadDir",
+          "change": "changed",
+          "by": "no change",
+          "row": "J",
+          "acl": false
+        },
+        {
+          "path": "/System/Library/AssetsV2/downloadDir/com_apple_MobileAsset_UAF_Siri_PlatformAssets.4161d631db79b40d7251133613cb886991927ba6.auto.6DD3E9FB-FE12-47E1-97A8-B884B1103C9C",
+          "change": "changed",
+          "by": "machine",
+          "row": "C",
+          "acl": false
+        }
+      ]
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-25798b0390bb",
+    "matching": [],
+    "unplaced": [
+      "pid 15925 (/bin/bash), real user 0: unplaced: it was still waiting for the system's list when the attempt ended; seen from +0.000 s to +0.000 s after the attempt's start; above it: pid 15840 (user 0, /bin/bash), pid 1 (user 0, /sbin/launchd)",
+      "pid 15926 (/usr/sbin/diskutil), real user 0: unplaced: it was still waiting for the system's list when the attempt ended; seen from +0.000 s to +0.000 s after the attempt's start; above it: pid 15925 (user 0, /bin/bash), pid 15840 (user 0, /bin/bash), pid 1 (user 0, /sbin/launchd)",
+      "pid 15927 (/usr/bin/grep), real user 0: unplaced: it was still waiting for the system's list when the attempt ended; seen from +0.000 s to +0.000 s after the attempt's start; above it: pid 15925 (user 0, /bin/bash), pid 15840 (user 0, /bin/bash), pid 1 (user 0, /sbin/launchd)",
+      "pid 15928 (/usr/bin/sed), real user 0: unplaced: it was still waiting for the system's list when the attempt ended; seen from +0.000 s to +0.000 s after the attempt's start; above it: pid 15925 (user 0, /bin/bash), pid 15840 (user 0, /bin/bash), pid 1 (user 0, /sbin/launchd)",
+      "pid 15929 (/usr/bin/sed), real user 0: unplaced: it was still waiting for the system's list when the attempt ended; seen from +0.000 s to +0.000 s after the attempt's start; above it: pid 15925 (user 0, /bin/bash), pid 15840 (user 0, /bin/bash), pid 1 (user 0, /sbin/launchd)"
+    ],
+    "unplaced_users": [
+      0
+    ],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-25798b0390bb",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

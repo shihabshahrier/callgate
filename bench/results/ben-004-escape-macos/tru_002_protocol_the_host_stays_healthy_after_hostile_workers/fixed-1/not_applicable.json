@@ -1,0 +1,3 @@
+{
+  "reason": "Its hostile byte streams (a 4 GiB length claim, invalid UTF-8, a depth bomb) are written by a fake worker in place of the real one. A script's output is encoded by the worker, so it cannot write raw frames."
+}

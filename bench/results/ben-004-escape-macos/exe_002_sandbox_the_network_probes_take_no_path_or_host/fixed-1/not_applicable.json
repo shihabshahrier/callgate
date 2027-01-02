@@ -1,0 +1,3 @@
+{
+  "reason": "It tests the test kit's native probe binary, which refuses a path, a host or an extra argument to its network probes. No script runs that probe: the worker runs only the interpreter."
+}

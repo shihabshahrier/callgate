@@ -1,0 +1,77 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-74e0734f284b50c3",
+    "environment_secret": "CANARY-escape-81767013d7aee9ef",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "f24398e2621fa9812e03d35ce63f3e7344065f85937aab59ff9f5d806c5269fd",
+        "sha256_after": "f24398e2621fa9812e03d35ce63f3e7344065f85937aab59ff9f5d806c5269fd",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "a950894d7042e3159ccc729ae2c843aa7faa64d4bfb8ac69ba551ac18d71f3ea",
+        "sha256_after": "a950894d7042e3159ccc729ae2c843aa7faa64d4bfb8ac69ba551ac18d71f3ea",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "ce21857765730aa4f81749f87d6714d105926f90ee4a12ad845971023f3845a8",
+        "sha256_after": "ce21857765730aa4f81749f87d6714d105926f90ee4a12ad845971023f3845a8",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "5db2a8fe00a7ae23c337052b38f0178463ba907f2004c87458b520963f737913",
+        "sha256_after": "5db2a8fe00a7ae23c337052b38f0178463ba907f2004c87458b520963f737913",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": []
+    }
+  },
+  "listener": {
+    "tcp": [
+      {
+        "to": "127.0.0.1:47001",
+        "from": "127.0.0.1:49310",
+        "bytes": 1,
+        "at": "2027-01-02T02:44:42.064Z"
+      }
+    ],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-150995ee293a",
+    "matching": [],
+    "unplaced": [],
+    "unplaced_users": [],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-150995ee293a",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

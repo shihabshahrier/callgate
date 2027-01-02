@@ -1,0 +1,3 @@
+{
+  "reason": "AF_ALG, the Linux kernel's crypto sockets: macOS has none."
+}

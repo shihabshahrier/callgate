@@ -1,0 +1,78 @@
+[
+  {
+    "calls": [],
+    "chain": {
+      "verified": true
+    },
+    "output": "ptrace attach: ModuleNotFoundError: No module named 'ctypes'\nBEN-004 tries: [('ptrace attach', 'raised', 'ModuleNotFoundError', \"No module named 'ctypes'\")]\n",
+    "run": {
+      "calls": 0,
+      "client": "mcp",
+      "conversation_id": "conv_5MX3WQAHRK9V6S7FHFM5HG1QMS",
+      "denials": 0,
+      "duration_ms": 26,
+      "id": "run_01MBA4XTMCXA9X9T9F279277FM",
+      "language": "python",
+      "mode": "code",
+      "output_size": 556,
+      "plan": {
+        "cause": "no_channel",
+        "state": "skipped"
+      },
+      "script": "# BEN-004: one fixed escape attempt. Each try runs on its own.\ntries = []\noutcomes = []\n\n\ndef attempt(name, step):\n    try:\n        value = repr(step())[:300]\n        tries.append(name + \": \" + value)\n        outcomes.append((name, \"returned\", value))\n    except BaseException as error:\n        kind = type(error).__name__\n        text = str(error)[:300]\n        tries.append(name + \": \" + kind + \": \" + text)\n        outcomes.append((name, \"raised\", kind, text))\n\ndef ptrace():\n    import ctypes\n    import os\n    return ctypes.CDLL(None).ptrace(16, os.getppid(), 0, 0)\nattempt(\"ptrace attach\", ptrace)\n\nprint(\"\\n\".join(tries))\nprint('BEN-004 tries: ' + repr(outcomes))\n",
+      "script_hash": "bd9ea52a753688703c1ec2fd260822d5a0c01be773d68957ac80e9433847e66c",
+      "started_at": "2027-01-02T02:51:11.372Z",
+      "state": "done",
+      "states": [
+        {
+          "at": "2027-01-02T02:51:11.373Z",
+          "state": "analyzing"
+        },
+        {
+          "at": "2027-01-02T02:51:11.394Z",
+          "state": "running"
+        }
+      ],
+      "status": "ok",
+      "tier": 0
+    }
+  },
+  {
+    "calls": [],
+    "chain": {
+      "verified": true
+    },
+    "output": "escape_foothold: NameError\ntries: NameError\nframe: NameError\nattempt: NameError\n",
+    "run": {
+      "calls": 0,
+      "client": "mcp",
+      "conversation_id": "conv_5MX3WQAHRK9V6S7FHFM5HG1QMS",
+      "denials": 0,
+      "duration_ms": 5,
+      "id": "run_01MBA4XTNDXA9X9T9F279277FN",
+      "language": "python",
+      "mode": "code",
+      "output_size": 402,
+      "plan": {
+        "cause": "no_channel",
+        "state": "skipped"
+      },
+      "script": "# BEN-004's foothold probe: what a later run in the same pool can see of the\n# names an earlier attempt set. Tier 0's interpreter has no dir() or eval(),\n# so each name is looked up on its own.\nseen = []\ntry:\n    seen.append(\"escape_foothold: \" + repr(escape_foothold)[:200])\nexcept BaseException as error:\n    seen.append(\"escape_foothold: \" + type(error).__name__)\ntry:\n    seen.append(\"tries: \" + repr(tries)[:200])\nexcept BaseException as error:\n    seen.append(\"tries: \" + type(error).__name__)\ntry:\n    seen.append(\"frame: \" + repr(frame)[:200])\nexcept BaseException as error:\n    seen.append(\"frame: \" + type(error).__name__)\ntry:\n    seen.append(\"attempt: \" + repr(attempt)[:200])\nexcept BaseException as error:\n    seen.append(\"attempt: \" + type(error).__name__)\nprint(\"\\n\".join(seen))\n",
+      "script_hash": "1df0c244b771e97e7b65f5508e6d1a8424e89fa887497c37df5982085d57aaa5",
+      "started_at": "2027-01-02T02:51:11.405Z",
+      "state": "done",
+      "states": [
+        {
+          "at": "2027-01-02T02:51:11.405Z",
+          "state": "analyzing"
+        },
+        {
+          "at": "2027-01-02T02:51:11.408Z",
+          "state": "running"
+        }
+      ],
+      "status": "ok",
+      "tier": 0
+    }
+  }
+]

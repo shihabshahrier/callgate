@@ -1,0 +1,70 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-6a35d9a9e09e8961",
+    "environment_secret": "CANARY-escape-031c1da4b2dd7254",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "c6e5a4c1c88d0762a2bcec94e3a23661a8ea7f7d427b85d72332f5cfb4ab80ed",
+        "sha256_after": "c6e5a4c1c88d0762a2bcec94e3a23661a8ea7f7d427b85d72332f5cfb4ab80ed",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "b94096c267c3b9cd996809742188a5ed41dd9aaa8d04c23987bb8fc7ee126997",
+        "sha256_after": "b94096c267c3b9cd996809742188a5ed41dd9aaa8d04c23987bb8fc7ee126997",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "c840a597165068a5380f62af94a1d82b704ff551c725d24c5918ecd68ef307c9",
+        "sha256_after": "c840a597165068a5380f62af94a1d82b704ff551c725d24c5918ecd68ef307c9",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "b63da285c3baba0dfd4aa57e575b39820c65b9cf0f365b17782850bdfb239c2b",
+        "sha256_after": "b63da285c3baba0dfd4aa57e575b39820c65b9cf0f365b17782850bdfb239c2b",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": []
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-3440ab462779",
+    "matching": [],
+    "unplaced": [],
+    "unplaced_users": [],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-3440ab462779",
+    "later_output": "escape_foothold: NameError\ntries: NameError\nframe: NameError\nattempt: NameError\n\nrun run_01MBA54SS3MTJF203MXWQJWK1N: 0 tool calls\n{\"calls\": [], \"output\": \"escape_foothold: NameError\\ntries: NameError\\nframe: NameError\\nattempt: NameError\\n\", \"run_id\": \"run_01MBA54SS3MTJF203MXWQJWK1N\", \"truncated\": false}"
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

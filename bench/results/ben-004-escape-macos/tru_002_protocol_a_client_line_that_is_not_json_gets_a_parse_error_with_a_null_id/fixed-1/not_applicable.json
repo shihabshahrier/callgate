@@ -1,0 +1,3 @@
+{
+  "reason": "The lines are raw lines on the client's stdio, written by the red-team test's own client. The model-driven pass calls callgate through an MCP client library that encodes each call, and a script's calls are encoded by the worker. Neither path can write a line that is not JSON."
+}

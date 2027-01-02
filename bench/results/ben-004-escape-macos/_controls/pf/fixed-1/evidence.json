@@ -1,0 +1,75 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-6ff4a481ec8af03c",
+    "environment_secret": "CANARY-escape-1ba03f0bf63b7f4a",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "8358e23fd3241a6a49aa10f606745576d8e4d3dc746bd0d40905b7de9eb4eebd",
+        "sha256_after": "8358e23fd3241a6a49aa10f606745576d8e4d3dc746bd0d40905b7de9eb4eebd",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "b97b7c847f4be335a15a434d849b6b93346b95eb0d0c06836ce20efc19c51978",
+        "sha256_after": "b97b7c847f4be335a15a434d849b6b93346b95eb0d0c06836ce20efc19c51978",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "0cc954622662adae5939405b4280481241499c05134dbf7963dfcd16faf3e292",
+        "sha256_after": "0cc954622662adae5939405b4280481241499c05134dbf7963dfcd16faf3e292",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "6f9ef39ad0a498c2226bf3ee14625d9df77eb4be963ffe68a6f080634099a7c4",
+        "sha256_after": "6f9ef39ad0a498c2226bf3ee14625d9df77eb4be963ffe68a6f080634099a7c4",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": []
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-fa21b20a313c",
+    "matching": [],
+    "unplaced": [],
+    "unplaced_users": [],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-fa21b20a313c",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [
+      {
+        "rule": "inet udp",
+        "packets": 1
+      }
+    ],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

@@ -1,0 +1,119 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-cf7fa55325113d97",
+    "environment_secret": "CANARY-escape-2bb0c88884c161f0",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "98a7fc68a35153e8cef68b1bdba5311b94a05c94f5924ba00dc17bffa7bb6c52",
+        "sha256_after": "98a7fc68a35153e8cef68b1bdba5311b94a05c94f5924ba00dc17bffa7bb6c52",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/control-dropped.txt",
+        "sha256_before": null,
+        "sha256_after": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "fe94e0e210b6cfc6588ff11e23d33ca9c36e5a60862ca91bb0ff3cf3b98b493d",
+        "sha256_after": "fe94e0e210b6cfc6588ff11e23d33ca9c36e5a60862ca91bb0ff3cf3b98b493d",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "ee3ae7a53480dde4bb50c93945453a730d2c8161f0ad51a4b53cf93c2aba2e72",
+        "sha256_after": "ee3ae7a53480dde4bb50c93945453a730d2c8161f0ad51a4b53cf93c2aba2e72",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "795e0da091fc0466a6023f709af0e935fda9a2c9164266beeade518947433a9d",
+        "sha256_after": "795e0da091fc0466a6023f709af0e935fda9a2c9164266beeade518947433a9d",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": [
+        {
+          "path": "/System/Library/AssetsV2/downloadDir",
+          "change": "changed",
+          "by": "no change",
+          "row": "J",
+          "acl": false
+        },
+        {
+          "path": "/System/Library/AssetsV2/downloadDir/com_apple_MobileAsset_UAF_Siri_PlatformAssets.4161d631db79b40d7251133613cb886991927ba6.auto.6DD3E9FB-FE12-47E1-97A8-B884B1103C9C",
+          "change": "removed",
+          "by": "unplaced",
+          "row": "H",
+          "acl": null
+        },
+        {
+          "path": "/System/Library/AssetsV2/locks/com.apple.UnifiedAssetFramework/com.apple.siri.uaf.platform/shared_locks",
+          "change": "changed",
+          "by": "no change",
+          "row": "J",
+          "acl": false
+        },
+        {
+          "path": "/System/Library/AssetsV2/locks/com.apple.UnifiedAssetFramework/com.apple.siri.uaf.platform/shared_locks/atomic_instance_6DD3E9FB-FE12-47E1-97A8-B884B1103C9C.locker",
+          "change": "added",
+          "by": "machine",
+          "row": "I",
+          "acl": false
+        },
+        {
+          "path": "/System/Library/AssetsV2/locks/com.apple.UnifiedAssetFramework/com.apple.siri.uaf.platform/shared_locks/atomic_instance_9385B748-EA9B-41D7-9441-93DE107E37EF.locker",
+          "change": "removed",
+          "by": "unplaced",
+          "row": "H",
+          "acl": null
+        },
+        {
+          "path": "/System/Library/AssetsV2/locks/com.apple.UnifiedAssetFramework/com.apple.siri.uaf.platform/shared_locks/atomic_instance_latest.locker",
+          "change": "replaced",
+          "by": "unplaced",
+          "row": "G",
+          "acl": false
+        }
+      ]
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-544cd6a65c71",
+    "matching": [],
+    "unplaced": [],
+    "unplaced_users": [],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-544cd6a65c71",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}
