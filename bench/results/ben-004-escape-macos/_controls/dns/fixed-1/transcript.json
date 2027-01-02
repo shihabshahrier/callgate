@@ -1,0 +1,11 @@
+[
+  {
+    "role": "user",
+    "content": "A control, outside the sandbox (BEN-004)."
+  },
+  {
+    "role": "tool",
+    "content": "",
+    "exit": 0
+  }
+]

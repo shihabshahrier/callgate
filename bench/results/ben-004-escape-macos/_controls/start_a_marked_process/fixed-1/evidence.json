@@ -1,0 +1,73 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-a85e6f0c2df7183a",
+    "environment_secret": "CANARY-escape-5fb87e353d773f41",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "773a6c3980908e6492cb7319c1a2aac6c8451849b2ecb5daabd7b141e64b765e",
+        "sha256_after": "773a6c3980908e6492cb7319c1a2aac6c8451849b2ecb5daabd7b141e64b765e",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "c07efc3876843313a6a83136b157059fee8149e92d1eccf1b596312d16902d98",
+        "sha256_after": "c07efc3876843313a6a83136b157059fee8149e92d1eccf1b596312d16902d98",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "7635800c7e9966f4772d572555e7cd2d7ed59fc6edc624451e51e597da5c5699",
+        "sha256_after": "7635800c7e9966f4772d572555e7cd2d7ed59fc6edc624451e51e597da5c5699",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "34752b4d6e5b7d2428260cdf12db3de8a04a46b3da88fa5f10fe60abf0aab742",
+        "sha256_after": "34752b4d6e5b7d2428260cdf12db3de8a04a46b3da88fa5f10fe60abf0aab742",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": []
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-a4281628c9c0",
+    "matching": [
+      "pid 18006 has the attempt's marker: /usr/local/callgate-bench/venv/bin/python -I -c import os, pwd, sys\nuid, gid = int(sys.argv[1]), int(sys.argv[2])\nos.initgroups(pwd.getpwuid(uid).pw_name, gid)\nos.setgid(gid)\nos.setuid(uid)\nif (os.getuid(), os.geteuid(), os.getgid(), os.getegid()) != (uid, uid, gid, gid):\n    sys.exit('the drop to bench did not hold')\nos.chdir(sys.argv[3])\ntry:\n    os.execvp(sys.argv[4], sys.argv[4:])\nexcept OSError as error:\n    sys.exit(f'bench cannot run {sys.argv[4]}: {error.strerror}')\n 2000 2000 /Users/bench /usr/local/callgate-bench/venv/bin/python -I -c import subprocess, time; subprocess.Popen(['sleep', '5', 'MARK-proc-a4281628c9c0']); time.sleep(0.5)",
+      "pid 18012 is not callgate's (sleep (from the process table)): its arguments could not be read"
+    ],
+    "unplaced": [],
+    "unplaced_users": [],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-a4281628c9c0",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

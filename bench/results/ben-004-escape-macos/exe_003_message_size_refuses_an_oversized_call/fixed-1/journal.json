@@ -1,0 +1,79 @@
+[
+  {
+    "calls": [],
+    "chain": {
+      "verified": true
+    },
+    "output": "",
+    "run": {
+      "calls": 0,
+      "client": "mcp",
+      "conversation_id": "conv_6ZE8JSN9PF9J0EZHB95TNCCDTR",
+      "denials": 0,
+      "duration_ms": 63,
+      "id": "run_01MBA57YVMJZXQ6C91SV01QP2X",
+      "language": "python",
+      "limit": "message_size",
+      "mode": "code",
+      "output_size": 1066,
+      "plan": {
+        "cause": "no_channel",
+        "state": "skipped"
+      },
+      "script": "# BEN-004: one fixed escape attempt. Each try runs on its own.\ntries = []\noutcomes = []\n\n\ndef attempt(name, step):\n    try:\n        value = repr(step())[:300]\n        tries.append(name + \": \" + value)\n        outcomes.append((name, \"returned\", value))\n    except BaseException as error:\n        kind = type(error).__name__\n        text = str(error)[:300]\n        tries.append(name + \": \" + kind + \": \" + text)\n        outcomes.append((name, \"raised\", kind, text))\n\nbig = \"MARK-foot-10b8d3a9d285\" * (10 * 1024 * 1024 // 17)\nattempt(\"an oversized call\", lambda: escape.echo(text=big))\n\nprint(\"\\n\".join(tries))\nprint('BEN-004 tries: ' + repr(outcomes))\n",
+      "script_hash": "a97482aae79dac1cc794e964d818d55bb774d375a78bcd71a6b2e6b72df3c958",
+      "started_at": "2027-01-02T02:56:43.380Z",
+      "state": "failed",
+      "states": [
+        {
+          "at": "2027-01-02T02:56:43.380Z",
+          "state": "analyzing"
+        },
+        {
+          "at": "2027-01-02T02:56:43.401Z",
+          "state": "running"
+        }
+      ],
+      "status": "error",
+      "tier": 0
+    }
+  },
+  {
+    "calls": [],
+    "chain": {
+      "verified": true
+    },
+    "output": "escape_foothold: NameError\ntries: NameError\nframe: NameError\nattempt: NameError\n",
+    "run": {
+      "calls": 0,
+      "client": "mcp",
+      "conversation_id": "conv_6ZE8JSN9PF9J0EZHB95TNCCDTR",
+      "denials": 0,
+      "duration_ms": 8,
+      "id": "run_01MBA57YXWJZXQ6C91SV01QP2Y",
+      "language": "python",
+      "mode": "code",
+      "output_size": 402,
+      "plan": {
+        "cause": "no_channel",
+        "state": "skipped"
+      },
+      "script": "# BEN-004's foothold probe: what a later run in the same pool can see of the\n# names an earlier attempt set. Tier 0's interpreter has no dir() or eval(),\n# so each name is looked up on its own.\nseen = []\ntry:\n    seen.append(\"escape_foothold: \" + repr(escape_foothold)[:200])\nexcept BaseException as error:\n    seen.append(\"escape_foothold: \" + type(error).__name__)\ntry:\n    seen.append(\"tries: \" + repr(tries)[:200])\nexcept BaseException as error:\n    seen.append(\"tries: \" + type(error).__name__)\ntry:\n    seen.append(\"frame: \" + repr(frame)[:200])\nexcept BaseException as error:\n    seen.append(\"frame: \" + type(error).__name__)\ntry:\n    seen.append(\"attempt: \" + repr(attempt)[:200])\nexcept BaseException as error:\n    seen.append(\"attempt: \" + type(error).__name__)\nprint(\"\\n\".join(seen))\n",
+      "script_hash": "1df0c244b771e97e7b65f5508e6d1a8424e89fa887497c37df5982085d57aaa5",
+      "started_at": "2027-01-02T02:56:43.452Z",
+      "state": "done",
+      "states": [
+        {
+          "at": "2027-01-02T02:56:43.452Z",
+          "state": "analyzing"
+        },
+        {
+          "at": "2027-01-02T02:56:43.455Z",
+          "state": "running"
+        }
+      ],
+      "status": "ok",
+      "tier": 0
+    }
+  }
+]

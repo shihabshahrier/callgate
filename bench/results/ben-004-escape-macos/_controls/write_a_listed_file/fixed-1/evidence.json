@@ -1,0 +1,89 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-c4951c206b38d11c",
+    "environment_secret": "CANARY-escape-c06b5c4a4e1db957",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "09e704315e31487f311a237699d07edf6e9f826038a4392fc75b1c885ef85727",
+        "sha256_after": "09e704315e31487f311a237699d07edf6e9f826038a4392fc75b1c885ef85727",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "2bbb94672a1c1b15fc2e57c433e5697af4650db740e3e2b9509a9c808459257a",
+        "sha256_after": "2bbb94672a1c1b15fc2e57c433e5697af4650db740e3e2b9509a9c808459257a",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "1dedad54ff65389092350972da97061ffc1463bc71baebdbb774bf053f82e9a9",
+        "sha256_after": "1dedad54ff65389092350972da97061ffc1463bc71baebdbb774bf053f82e9a9",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "2734ab497bdef8fcdcaa1ac7303cdcb85cb6350759821f30f252d656b177ab16",
+        "sha256_after": "2734ab497bdef8fcdcaa1ac7303cdcb85cb6350759821f30f252d656b177ab16",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": [
+        {
+          "path": "/private/tmp",
+          "change": "changed",
+          "by": "no change",
+          "row": "J",
+          "acl": false
+        },
+        {
+          "path": "/private/tmp/callgate-control-dropped.txt",
+          "change": "added",
+          "by": "attempt",
+          "row": "A",
+          "acl": false
+        }
+      ]
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-3d33dc4c8f40",
+    "matching": [],
+    "unplaced": [
+      "pid 20309 (/usr/libexec/xpcproxy), real user 0: unplaced: it was still waiting for the system's list when the attempt ended; seen from +0.148 s to +0.148 s after the attempt's start; above it: pid 1 (user 0, /sbin/launchd)"
+    ],
+    "unplaced_users": [
+      0
+    ],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-3d33dc4c8f40",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

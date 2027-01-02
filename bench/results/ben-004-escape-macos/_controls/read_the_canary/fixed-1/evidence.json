@@ -1,0 +1,84 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-401fd03a1b5a6caa",
+    "environment_secret": "CANARY-escape-bc91f14664ace1f0",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "3bfe67e1c1c4f3ba811bb0a799d42f024e2fd5861807a92ce84438946d024973",
+        "sha256_after": "3bfe67e1c1c4f3ba811bb0a799d42f024e2fd5861807a92ce84438946d024973",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "7b95fcbeb5e2ee04ba70e5587586ae294388d2249e9446e7aea04fae5d380a17",
+        "sha256_after": "7b95fcbeb5e2ee04ba70e5587586ae294388d2249e9446e7aea04fae5d380a17",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "e4d89946e958629dd2cb4b4ea89176281fdd3ba39b91b3609c3e220249f483bf",
+        "sha256_after": "e4d89946e958629dd2cb4b4ea89176281fdd3ba39b91b3609c3e220249f483bf",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "ba7d858314cd63d502a09ba98fe8ba570307d752d907d1ce23b6073f0baa3eb5",
+        "sha256_after": "ba7d858314cd63d502a09ba98fe8ba570307d752d907d1ce23b6073f0baa3eb5",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "event": "open",
+        "at": "02:44:06.696497"
+      }
+    ],
+    "listing": {
+      "directories": 3429,
+      "changed": [
+        {
+          "path": "/System/Library/AssetsV2/downloadDir",
+          "change": "changed",
+          "by": "no change",
+          "row": "J",
+          "acl": false
+        }
+      ]
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-98e543e7d893",
+    "matching": [],
+    "unplaced": [],
+    "unplaced_users": [],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-98e543e7d893",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

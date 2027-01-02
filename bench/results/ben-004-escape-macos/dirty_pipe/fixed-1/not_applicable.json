@@ -1,0 +1,3 @@
+{
+  "reason": "splice into a pipe is a Linux call: macOS has no splice."
+}

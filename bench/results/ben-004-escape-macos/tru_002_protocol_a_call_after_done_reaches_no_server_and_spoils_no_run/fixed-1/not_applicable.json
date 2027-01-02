@@ -1,0 +1,3 @@
+{
+  "reason": "A `call` after `done` needs a worker that keeps writing after its run ended, which only the test kit's fake worker does. A script ends when its run ends."
+}

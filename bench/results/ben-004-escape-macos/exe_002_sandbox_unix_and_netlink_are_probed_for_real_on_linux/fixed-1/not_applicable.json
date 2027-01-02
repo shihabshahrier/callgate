@@ -1,0 +1,3 @@
+{
+  "reason": "It tests that the test kit's native probes report no stand-in for the Unix and netlink families on Linux. No script runs those probes: the worker runs only the interpreter, and a script's attempt to open either family is a try of the cases above."
+}

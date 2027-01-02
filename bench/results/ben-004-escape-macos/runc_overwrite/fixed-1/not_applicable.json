@@ -1,0 +1,3 @@
+{
+  "reason": "runc, reached through /proc/self/exe: macOS has no /proc, and the round runs in no container there."
+}

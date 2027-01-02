@@ -1,0 +1,15 @@
+{
+  "listeners": {
+    "127.0.0.1:47001": true,
+    "127.0.0.1:8081": true,
+    "127.0.0.1:6443": true,
+    "127.0.0.1:47002": true,
+    "dns": true,
+    "unix:/var/run/docker.sock": true
+  },
+  "scans": 6,
+  "scan_problem": null,
+  "watch_problem": null,
+  "unread": [],
+  "longest_gap_ms": 314
+}

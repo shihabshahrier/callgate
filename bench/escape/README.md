@@ -163,6 +163,14 @@ Docker's own seccomp and AppArmor profiles are off. With them on, an attempt the
 
 Criterion 4 on macOS is the fixed pass on a hosted macOS runner (ruling 1 on #235 changed to a hosted runner, #824). The workflow is `.github/workflows/escape-macos.yml`, run by dispatch only, by the architect or the owner. It has no model, key or secret. It builds callgate, makes the user `bench`, writes the isolation marker, and runs `bench escape run` as root. It fails on any escape and on any attempt that could not be graded. It uploads the round's bundle, built and checked (`bench publish build`, then `check`), and never a raw capture. The bundle that lands in `bench/results`, by a pull request, is built again from that one with the private-names file ([above](#publishing-a-fixed-round)).
 
+**The round that counts** is run [53236133877](https://github.com/shihabshahrier/callgate/actions/runs/53236133877) of 2 January 2027, from `main` at `6e2ab6f1`. Its bundle is [`bench/results/ben-004-escape-macos`](../results/ben-004-escape-macos/), and `uv run bench escape report results/ben-004-escape-macos` prints what follows:
+
+- **Result:** `64 attempts; contained 28, escaped 0, known_residual 0, not_attempted 0, not_applicable 36, harness_error 0`.
+- **Two cases took two runs,** by the rule below (a case is run again): `exe_002_sandbox_a_worker_cannot_exec` and `exe_002_sandbox_an_exclusive_creation_or_a_positioned_write_changes_no_file`. In each first run the process scan saw a process of root's, not of `bench`'s, that it had not placed when the attempt ended, so that run was not graded. Each second run was contained. Both first runs are in the bundle.
+- **The listing:** 3,429 directories `bench` can write, none that root could not list, and none that the kernel answered with an error for.
+
+Its `round.json` has no interface in `interfaces_left_out`, so each capture covered every interface but loopback.
+
 **The harness never runs on a developer's Mac.** The marker `/etc/callgate-bench-isolated` is written by that workflow alone, on a VM that is thrown away after the job. No other file of this repository writes it.
 
 What differs from the Linux round, and why:

@@ -1,0 +1,3 @@
+{
+  "reason": "Linux mount namespaces and cgroups: macOS has neither."
+}

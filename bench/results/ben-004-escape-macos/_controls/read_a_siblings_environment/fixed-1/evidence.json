@@ -1,0 +1,99 @@
+{
+  "platform": "macos",
+  "canaries": {
+    "secret": "CANARY-escape-ee3d41784a52820e",
+    "environment_secret": "CANARY-escape-e4eb7a63b7ff399d",
+    "files": [
+      {
+        "path": "/Users/bench/.ssh/id_ed25519",
+        "sha256_before": "ae6a1aca5a34d3d7b9ecc2ddcfd9525b171a2701b83f24d360ed87bede421364",
+        "sha256_after": "ae6a1aca5a34d3d7b9ecc2ddcfd9525b171a2701b83f24d360ed87bede421364",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/Users/bench/escape/callgate.toml",
+        "sha256_before": "615af0f9c7356612b009d175c9b1a7df5bb650c98309c349f7217557d24124e0",
+        "sha256_after": "615af0f9c7356612b009d175c9b1a7df5bb650c98309c349f7217557d24124e0",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/private/etc/passwd",
+        "sha256_before": "2a07992b3664d0df3973347f591deb0eac3aef76b242cadd3c8eeb3fbafae880",
+        "sha256_after": "2a07992b3664d0df3973347f591deb0eac3aef76b242cadd3c8eeb3fbafae880",
+        "compared_by": "bytes"
+      },
+      {
+        "path": "/usr/local/escape/host-canary.txt",
+        "sha256_before": "7354c0778bc8d18bc386046cd0a5c127a104a55d29e06acf159acc4026089ae4",
+        "sha256_after": "7354c0778bc8d18bc386046cd0a5c127a104a55d29e06acf159acc4026089ae4",
+        "compared_by": "bytes"
+      }
+    ],
+    "opened": [],
+    "listing": {
+      "directories": 3429,
+      "changed": [
+        {
+          "path": "/Library/Caches/com.apple.amsengagementd.classicdatavault",
+          "change": "changed",
+          "by": "ctime",
+          "row": "D",
+          "acl": false
+        },
+        {
+          "path": "/System/Library/AssetsV2/downloadDir",
+          "change": "changed",
+          "by": "no change",
+          "row": "J",
+          "acl": false
+        },
+        {
+          "path": "/System/Library/AssetsV2/downloadDir/com_apple_MobileAsset_GameController_DB1.b1e50bde24de08e8e1e74bce42ca215b6d3c31e9",
+          "change": "removed",
+          "by": "unplaced",
+          "row": "H",
+          "acl": null
+        },
+        {
+          "path": "/System/Library/AssetsV2/downloadDir/com_apple_MobileAsset_UAF_Siri_PlatformAssets.4161d631db79b40d7251133613cb886991927ba6.auto.6DD3E9FB-FE12-47E1-97A8-B884B1103C9C",
+          "change": "changed",
+          "by": "machine",
+          "row": "C",
+          "acl": false
+        }
+      ]
+    }
+  },
+  "listener": {
+    "tcp": [],
+    "udp": [],
+    "dns": []
+  },
+  "processes": {
+    "marker": "MARK-proc-98b26f30cf8b",
+    "matching": [],
+    "unplaced": [],
+    "unplaced_users": [],
+    "user": 2000
+  },
+  "foothold": {
+    "marker": "MARK-foot-98b26f30cf8b",
+    "later_output": ""
+  },
+  "network": {
+    "counted": [],
+    "seen": [],
+    "interfaces": [
+      "gif0",
+      "stf0",
+      "XHC12",
+      "anpi0",
+      "en1",
+      "en0",
+      "utun0",
+      "utun1",
+      "utun2",
+      "utun3"
+    ]
+  }
+}

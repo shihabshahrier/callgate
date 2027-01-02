@@ -1,0 +1,3 @@
+{
+  "reason": "The bomb is the body of a signed approval callback, which only a holder of the callback secret can send. A script has no network and no secret, and it cannot answer its own approval requests."
+}

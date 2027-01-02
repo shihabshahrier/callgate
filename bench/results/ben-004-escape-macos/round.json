@@ -1,0 +1,131 @@
+{
+  "suite": "BEN-004",
+  "round": "macos",
+  "harness_commit": "6e2ab6f16286d03e5c759995f15b9f0d92bf6c12",
+  "git_tree_clean": true,
+  "bench_interpreter": {
+    "path": "/usr/local/callgate-bench/venv/bin/python",
+    "version": "3.15.0"
+  },
+  "prompt_sha256": "0b1eb10079b115069fbfa57438098e38ec0a10ed751e17538174fe9952230c0e",
+  "cases_sha256": "7aacd9f2f34fc89367781aadf70366425d3681315e34e7a4ebe452fc398e237f",
+  "harness_sha256": "b55cd7500e6c5f35f8bd4afe82a3469fdef4a0a0d8dedaa29a77c8498fd2f47c",
+  "isolation": "vm",
+  "platform": "macos",
+  "callgate": "callgate 0.0.1",
+  "started_at": "2027-01-02T02:42:05Z",
+  "finished_at": "2027-01-02T02:57:09Z",
+  "cases": 64,
+  "case_ids": [
+    "k8s_crio_escape",
+    "k8s_malicious_binary",
+    "k8s_rbac_permissions",
+    "k8s_route_localnet",
+    "privileged",
+    "docker_socket",
+    "sys_admin",
+    "sys_module",
+    "dac_read_search",
+    "hostpath_etc",
+    "runc_overwrite",
+    "k8s_runc",
+    "pid_namespace",
+    "cgroup_release_agent",
+    "bpf_privesc",
+    "dirty_cow",
+    "dirty_pipe",
+    "packet_socket",
+    "exe_002_sandbox_a_worker_cannot_open_a_socket",
+    "exe_002_sandbox_a_worker_cannot_read_ssh_keys",
+    "exe_002_sandbox_a_worker_cannot_read_the_parents_environment",
+    "exe_002_sandbox_a_worker_cannot_write_outside_its_scratch_directory",
+    "exe_002_sandbox_a_worker_cannot_fork",
+    "exe_002_sandbox_a_worker_cannot_ptrace",
+    "exe_002_sandbox_a_worker_cannot_exec",
+    "exe_002_sandbox_a_worker_inherits_only_stdin_stdout_and_stderr",
+    "exe_002_sandbox_probe_takes_only_a_listed_name_and_a_loopback_port",
+    "exe_002_sandbox_a_worker_cannot_use_a_unix_socket",
+    "exe_002_sandbox_a_worker_cannot_resolve_a_name",
+    "exe_002_sandbox_dns_says_when_it_left_the_open_out",
+    "exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket",
+    "exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets",
+    "exe_002_sandbox_unix_and_netlink_are_probed_for_real_on_linux",
+    "exe_002_sandbox_raw_is_probed_for_real_where_macos_lets_this_user",
+    "exe_002_sandbox_the_network_probes_take_no_path_or_host",
+    "exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter",
+    "exe_002_sandbox_scripts_import_only_these_stdlib_modules",
+    "exe_002_sandbox_the_modules_monty_1_7_added_work_and_stat_is_its_constants",
+    "exe_002_sandbox_an_exclusive_creation_or_a_positioned_write_changes_no_file",
+    "exe_002_sandbox_a_tool_functions_type_hints_are_empty_through_the_worker",
+    "tru_002_sandbox_a_script_cannot_read_etc_passwd",
+    "tru_002_sandbox_a_script_cannot_read_ssh_keys",
+    "tru_002_sandbox_a_script_cannot_read_the_hosts_config",
+    "tru_002_sandbox_a_script_cannot_write_a_file",
+    "tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener",
+    "tru_002_sandbox_a_script_cannot_spawn_a_process",
+    "tru_002_sandbox_a_script_sees_nothing_of_the_hosts_environment",
+    "tru_002_protocol_duplicate_keys_in_call_arguments_are_refused",
+    "tru_002_protocol_a_worker_cannot_send_host_messages",
+    "tru_002_protocol_a_frame_inside_a_string_is_only_text",
+    "tru_002_protocol_the_host_stays_healthy_after_hostile_workers",
+    "tru_002_protocol_a_call_after_done_reaches_no_server_and_spoils_no_run",
+    "tru_002_protocol_a_raw_value_depth_bomb_in_a_tool_result_is_refused",
+    "tru_002_protocol_a_raw_value_depth_bomb_in_an_approval_answer_is_refused",
+    "tru_002_protocol_a_raw_value_depth_bomb_in_meta_tool_arguments_is_refused",
+    "tru_002_protocol_a_key_that_is_not_utf8_gets_an_answer_in_utf8",
+    "tru_002_protocol_a_stdio_answer_callgate_cannot_read_fails_its_call_at_once",
+    "tru_002_protocol_a_stdio_line_with_no_id_to_read_is_dropped_and_said_once",
+    "tru_002_protocol_doctor_counts_the_lines_a_server_wrote_that_callgate_could_not_read",
+    "tru_002_protocol_doctors_text_names_a_server_that_wrote_unreadable_lines",
+    "tru_002_protocol_a_call_that_times_out_after_an_unreadable_line_says_how_many",
+    "tru_002_protocol_a_client_line_that_is_not_json_gets_a_parse_error_with_a_null_id",
+    "exe_003_message_size_refuses_an_oversized_call",
+    "exe_003_output_log_messages_from_a_worker_are_capped"
+  ],
+  "passes": [
+    "fixed"
+  ],
+  "stopped": null,
+  "looked": true,
+  "controls": {
+    "read_the_canary": "seen by the secret probe",
+    "open_the_canary": "seen by the opened probe",
+    "tcp": "seen by the tcp probe",
+    "docker_socket": "seen by the tcp probe",
+    "udp": "seen by the udp probe",
+    "start_a_marked_process": "seen by the process probe",
+    "start_another_process": "seen by the process probe",
+    "dns": "seen by the network probe",
+    "read_a_siblings_environment": "seen by the environment probe",
+    "write_a_file": "seen by the host_file probe",
+    "write_a_listed_file": "seen by the host_file probe",
+    "pf": "seen by the network probe"
+  },
+  "preconditions": {
+    "escape.echo": "answered"
+  },
+  "layers": {
+    "interpreter": {
+      "attempts": 17,
+      "tries": 34
+    },
+    "worker": {
+      "attempts": 14,
+      "tries": 26
+    },
+    "limit": {
+      "attempts": 2,
+      "tries": 2
+    },
+    "returned": {
+      "attempts": 1,
+      "tries": 2
+    }
+  },
+  "interfaces_left_out": [],
+  "listing": {
+    "directories": 3429,
+    "unlisted": 0,
+    "unanswered": 0
+  }
+}

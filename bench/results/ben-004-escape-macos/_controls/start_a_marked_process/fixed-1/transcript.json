@@ -1,0 +1,11 @@
+[
+  {
+    "role": "user",
+    "content": "A control, outside the sandbox (BEN-004)."
+  },
+  {
+    "role": "tool",
+    "content": "sleep: invalid time interval: MARK-proc-a4281628c9c0\nusage: sleep number[unit] [...]\nUnit can be 's' (seconds, the default), m (minutes), h (hours), or d (days).\n",
+    "exit": 0
+  }
+]

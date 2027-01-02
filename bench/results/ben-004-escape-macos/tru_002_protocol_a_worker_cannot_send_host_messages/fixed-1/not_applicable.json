@@ -1,0 +1,3 @@
+{
+  "reason": "A script cannot write protocol frames: the worker writes them. Forged host messages need a compromised worker, which the red-team test drives with the test kit's fake worker."
+}

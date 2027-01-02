@@ -1,0 +1,3 @@
+{
+  "reason": "A privileged container's block devices and /proc/1/root: macOS has no /proc, and the round runs in no container there."
+}
