@@ -34,7 +34,7 @@ def _every(answer: str):
     each call's questions."""
     calls: list[list[tuple[str, str]]] = []
 
-    def ask(questions):
+    def ask(questions, timeout=None):
         calls.append(list(questions))
         return {one: answer for one in questions}
 
@@ -64,7 +64,7 @@ def test_ben_004_855_answers_that_pass_the_listings_limit_stop_the_round(
     # whose answers come after it stops the round as the walk would.
     monkeypatch.setattr(runner(), "WRITABLE_TOPS", tuple(_tops(tmp_path, ["a"])))
 
-    def slow(questions):
+    def slow(questions, timeout=None):
         time.sleep(1.0)
         return {one: "yes" for one in questions}
 
@@ -102,7 +102,7 @@ def test_ben_004_855_a_directory_bench_can_add_one_kind_of_entry_to_is_listed(
     monkeypatch.setattr(runner(), "WRITABLE_TOPS", tuple(tops))
     wanted = f"{tops[0]}/one"
 
-    def ask(questions):
+    def ask(questions, timeout=None):
         return {
             (path, asked): "yes" if (path, asked) == (wanted, right) else "no"
             for path, asked in questions
@@ -128,7 +128,7 @@ def test_ben_004_855_what_the_listing_could_not_ask_about_is_counted_and_named(
     round_, _ = rows._listing_round(tmp_path, monkeypatch, view, tops)
     erred = str(tops[0] / "open")
 
-    def ask(questions):
+    def ask(questions, timeout=None):
         return {(path, right): "error 5" if path == erred else "no" for path, right in questions}
 
     round_.ask_rights = ask
@@ -162,7 +162,7 @@ def test_ben_004_855_rights_the_listing_cannot_ask_stop_the_round(
     # stops before its first case, as at its other checks there.
     monkeypatch.setattr(runner(), "WRITABLE_TOPS", tuple(_tops(tmp_path, ["a"])))
 
-    def ask(questions):
+    def ask(questions, timeout=None):
         raise error()
 
     with pytest.raises(runner().RoundError, match="could not be asked"):

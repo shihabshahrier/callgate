@@ -132,7 +132,7 @@ def _listing_round(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, view: dict, 
     runs one, walks ``view`` as `bench` would."""
     asked: list[tuple[str, str]] = []
 
-    def ask_rights(questions):
+    def ask_rights(questions, timeout=None):
         asked.extend(questions)
         return {(path, right): "yes" if view[path][2] else "no" for path, right in questions}
 
@@ -393,7 +393,7 @@ def _macos_round(
         def check_rights(self) -> None:
             pass
 
-        def ask_rights(self, questions):
+        def ask_rights(self, questions, timeout=None):
             return {one: "no" for one in questions}
 
         def _as_bench_once(self, argv, timeout):

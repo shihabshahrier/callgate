@@ -203,7 +203,7 @@ def test_ben_004_855_a_directory_root_could_not_list_is_itself_asked_about(
     unlisted: list[str] = []
     try:
         found = runner().writable_directories(
-            lambda questions: {one: "yes" for one in questions},
+            lambda questions, timeout=None: {one: "yes" for one in questions},
             time.monotonic() + 60,
             unlisted,
             [],
@@ -228,7 +228,7 @@ def test_ben_004_855_a_directory_whose_mode_bench_can_change_is_listed(
     monkeypatch.setattr(runner(), "WRITABLE_TOPS", (str(top),))
     wanted = str(top / "own")
 
-    def ask(questions):
+    def ask(questions, timeout=None):
         return {
             (path, right): "yes" if (path, right) == (wanted, "_WPERM_OK") else "no"
             for path, right in questions
